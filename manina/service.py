@@ -97,7 +97,7 @@ def detect_usb_radio():
                         setting.getProtocol(),
                     ) == USB_BT_HCI_CLASS_TUPLE:
                         return "usb:0"
-    return "unavailable"
+    return "macos"
 
 
 async def write_pipe(child, data):
@@ -107,9 +107,32 @@ async def write_pipe(child, data):
     await child.stdin.drain()
 
 
+async def save_frame(media, path):
+    """Write the current mirrored screen to a JPEG file, by decoding what the video cache holds."""
+    backlog = media.backlog()
+    if backlog is None:
+        raise InputError(
+            "no video to decode (start or restart screen mirroring to Manina Mac)"
+        )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg",
+            *"-loglevel error -y -f h264 -i pipe:0 -update 1 -q:v 3 -f image2".split(),  # noqa: SIM905
+            str(path),
+            stdin=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError as exc:
+        raise InputError("ffmpeg is not installed (brew install ffmpeg)") from exc
+    _, err = await proc.communicate(backlog)
+    if proc.returncode:
+        raise InputError("ffmpeg: " + err.decode(errors="replace").strip()[-200:])
+
+
 class Board:
     def __init__(self, args):
         self.cfg = cfg_read()
+        self.args = args
         self.radio_backend = getattr(args, "radio", None) or "auto"
         if self.radio_backend == "auto":
             self.radio_backend = detect_usb_radio()
@@ -117,7 +140,7 @@ class Board:
         self.owner_key = "le_owner" if self.single_link else "owner"
         if self.single_link and "le_irk" not in self.cfg:
             self.cfg["le_irk"] = secrets.token_hex(16)
-        for field in ("peer", "serial", "interface", "ssid", "baud"):
+        for field in ("serial", "interface", "ssid", "baud"):
             val = getattr(args, field, None)
             if val is not None:
                 self.cfg[field] = val
@@ -128,10 +151,17 @@ class Board:
         self.bt_ready = self.linked = False
         self.bt_detail = "starting"
         self.app_setup = "waiting for app"
-        self.bt_attempts = 0
         self.bt_listening = False
         self.began = time.monotonic()
+        self.inputs = 0  # keyboard and pointer commands carried out, for the monitor
+        self.last_input = ""
         airplay_peer = getattr(args, "airplay_peer", None)
+        if airplay_peer:
+            self.cfg["phone_ip"] = str(airplay_peer)
+            cfg_save(self.cfg)
+        elif getattr(args, "standalone", False):
+            # No app: mirror from the phone that was here last.
+            airplay_peer = self.cfg.get("phone_ip")
         self.media = Media(
             self.ble_video,
             self.set_owner,
@@ -172,6 +202,7 @@ class Board:
 
     def status(self):
         m = self.media
+        fresh = time.monotonic() - m.window_start < 3
         data = {
             "hidm": self.cfg["mode"],
             "usb": "ok" if self.usb.ready else "off",
@@ -186,15 +217,21 @@ class Board:
             "ptr": "abs" if self.absolute() else "rel",
             "abs": int(self.absolute()),
             "gop": m.gop_bytes,
+            "kbps": m.kbps if fresh else 0,
+            "fps": m.fps if fresh else 0,
+            "idr": m.idr_ms,
+            "ovf": m.overflows,
+            "src": m.model,
+            "vage": int((time.monotonic() - m.last_frame) * 1000)
+            if m.last_frame
+            else 0,
+            "owner": "app" if self.linked else "none",
+            "udp": {"n": int(m.link is not None)},
             "name": self.name,
             "fz": int(m.frozen),
         }
         if self.cfg["mode"] == "ble":
             data["hid"] = "ok" if self.bt_ready else "off"
-        if m.model:
-            data["src"] = m.model
-        if m.last_frame:
-            data["vage"] = int((time.monotonic() - m.last_frame) * 1000)
         return data
 
     def net(self):
@@ -214,10 +251,8 @@ class Board:
             "advertising": self.advertising,
             "app_connected": self.linked,
             "app_setup": self.app_setup,
-            "bluetooth_target_configured": bool(self.cfg.get("peer")),
             "bluetooth_hid": self.bt_ready,
             "bluetooth_detail": self.bt_detail,
-            "bluetooth_attempts": self.bt_attempts,
             "bluetooth_listening": self.bt_listening,
             "usb_hid": self.usb.ready,
             "input": self.cfg["mode"],
@@ -227,6 +262,11 @@ class Board:
             "airplay_mirror_starts": self.air_mirror_starts,
             "airplay": self.media.ap,
             "airplay_video_frames": self.media.received_frames,
+            "airplay_fps": self.media.fps if self.media.ap == "streaming" else 0,
+            "airplay_kbps": self.media.kbps if self.media.ap == "streaming" else 0,
+            "inputs": self.inputs,
+            "last_input": self.last_input,
+            "uptime": int(time.monotonic() - self.began),
             "airplay_peer": self.media.owner,
             "video_tcp": f"{self.ip}:7201",
             "authenticated_video": self.media.link is not None,
@@ -244,7 +284,7 @@ class Board:
                 raise
 
     async def request(self, data, **fields):
-        if not self.linked:
+        if not self.linked and fields.get("op") != "hid":
             raise InputError("app is disconnected")
         self.ticket += 1
         t = self.ticket
@@ -284,7 +324,11 @@ class Board:
             self.air.stdin.write(line.encode() + b"\n")
 
     def set_owner(self, ip):
-        self.air_cmd("owner " + str(ipaddress.IPv4Address(ip)))
+        ip = str(ipaddress.IPv4Address(ip))
+        if ip != "127.0.0.1" and self.cfg.get("phone_ip") != ip:
+            self.cfg["phone_ip"] = ip
+            cfg_save(self.cfg)
+        self.air_cmd("owner " + ip)
 
     async def state(self):
         await self.radio_send(
@@ -346,7 +390,6 @@ class Board:
             elif event == "hid":
                 self.bt_ready = m["ready"]
                 self.bt_detail = m["detail"]
-                self.bt_attempts = m["attempts"]
                 self.bt_listening = m["listening"]
             elif event == "radio":
                 self.radio_state = {
@@ -382,6 +425,61 @@ class Board:
         self.bt_detail = self.app_setup = self.radio_state
         await self.stop.wait()
 
+    async def pairing_watch(self):
+        """Built-in radio: follow bluetoothd's pairing decisions.
+
+        bluetoothd denies a pairing request from a phone identity no session is attached to, and it names
+        that identity only in its log. The helper attaches to it, so the phone's next request is shown.
+        macOS then asks its user to confirm; within the pairing window the service confirms for them.
+        """
+        if self.radio_backend != "macos":
+            await self.stop.wait()
+            return
+        log = await asyncio.create_subprocess_exec(
+            "/usr/bin/log",
+            "stream",
+            "--style",
+            "compact",
+            "--predicate",
+            'process == "bluetoothd" AND (eventMessage CONTAINS "Denying pairing request from device"'
+            ' OR eventMessage CONTAINS "Displaying pairing request alert")',
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            while line := await log.stdout.readline():
+                text = line.decode(errors="replace")
+                if "Denying pairing request" in text:
+                    if m := re.search(r'device "([0-9A-Fa-f-]{36})"', text):
+                        await self.radio_send(op="identity", id=m[1])
+                elif "local.manina.mac-board" in text and (
+                    self.cfg.get(self.owner_key) or time.monotonic() - self.began < 180
+                ):
+                    asyncio.create_task(self.confirm_pairing())
+        finally:
+            if log.returncode is None:
+                log.kill()
+
+    async def confirm_pairing(self):
+        # The phone shows the same request and its user confirms it there.
+        script = (
+            'tell application "System Events" to tell process "BluetoothUIServer" to '
+            "click (first button of window 1 whose name is in "
+            '{"连接", "Connect", "配对", "Pair"})'
+        )
+        for _ in range(10):
+            await asyncio.sleep(1)
+            p = await asyncio.create_subprocess_exec(
+                "/usr/bin/osascript",
+                "-e",
+                script,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            if await p.wait() == 0:
+                self.app_setup = "confirmed the pairing request on this Mac"
+                return
+
     async def disconnect_app(self):
         self.linked = False
         self.app_setup = "disconnected"
@@ -408,9 +506,9 @@ class Board:
                 self.air_connections += 1
             elif typ == b"B":
                 self.air_mirror_starts += 1
-                self.media.ap = "connected"
+                self.media.begin_mirror()
             elif typ == b"E":
-                self.media.reset()
+                self.media.end_mirror()
             elif typ == b"M":
                 self.media.model = data.decode("ascii", errors="ignore")
             elif typ == b"V" and (self.linked or self.media.pinned_owner):
@@ -438,9 +536,8 @@ class Board:
             await self.media.snap()
         elif cmd == "stream" and arg in ("on", "off"):
             self.media.streaming = arg == "on"
-            self.media.clear_queue()
-            if arg == "on" and not self.media.link:
-                self.media.enqueue(self.media.cached())
+            if not self.media.link:
+                self.media.restart_ble()
         elif cmd == "bench":
             (kb,) = numbers(arg, 1, 1)
             if not 1 <= kb <= 4096:
@@ -504,7 +601,11 @@ class Board:
         elif cmd in ("hear", "heard") and arg:
             pass  # Local transcription stays in the app; there is no CLI relay.
         else:
-            return await self.pointer.run(cmd, arg)
+            reply = await self.pointer.run(cmd, arg)
+            self.inputs += 1
+            # Typed text may be private: the monitor shows only that something was typed.
+            self.last_input = cmd if cmd == "type" else f"{cmd} {arg}".strip()
+            return reply
         return "ok"
 
     async def command(self, session, line):
@@ -554,25 +655,26 @@ class Board:
             if cmd == b"stop":
                 self.restart = False
                 self.stop.set()
-            elif cmd == b"connect-hid":
-                if self.radio_backend != "macos":
-                    error = (
-                        "connect-hid is only for the macos Classic diagnostic backend."
-                    )
-                elif self.cfg["mode"] != "ble":
-                    error = "Select Bluetooth input in the app first."
-                elif not self.cfg.get("peer"):
-                    error = "Select a phone with ./board pair or ./board target-from-usb first."
-                else:
-                    await self.radio_send(op="connect-hid")
-            elif re.fullmatch(rb"peer (?:[0-9A-F]{2}:){5}[0-9A-F]{2}", cmd):
-                async with self.input_lock:
-                    self.cfg["peer"] = cmd[5:].decode()
-                    cfg_save(self.cfg)
-                    if self.radio_backend == "macos":
-                        self.pointer.cancel_timer()
-                        self.bt_ready = False
-                        await self.radio_send(op="peer", peer=self.cfg["peer"])
+            elif cmd.startswith(b"frame "):
+                # The current mirrored screen as a JPEG file, for a controller on this Mac.
+                try:
+                    await save_frame(self.media, Path(cmd[6:].decode()))
+                    writer.write(json.dumps({"reply": "ok"}).encode() + b"\n")
+                except (InputError, OSError) as exc:
+                    writer.write(json.dumps({"error": str(exc)}).encode() + b"\n")
+                await writer.drain()
+                return
+            elif cmd.startswith(b"input "):
+                # The same commands the app sends, from this Mac: ./board input move 120 300
+                name, _, arg = cmd[6:].decode().strip().partition(" ")
+                try:
+                    async with self.input_lock:
+                        reply = await self.handle(name, arg.strip())
+                    writer.write(json.dumps({"reply": reply or "ok"}).encode() + b"\n")
+                except InputError as exc:
+                    writer.write(json.dumps({"error": str(exc)}).encode() + b"\n")
+                await writer.drain()
+                return
             reply = {"error": error} if error else self.local_status()
             writer.write(json.dumps(reply).encode() + b"\n")
             await writer.drain()
@@ -622,6 +724,7 @@ class Board:
                 str(self.cfg["w"]),
                 str(self.cfg["h"]),
                 str(self.cfg["fps"]),
+                self.ip,
                 stdin=PIPE,
                 stdout=PIPE,
             )
@@ -641,7 +744,7 @@ class Board:
                 name=self.name,
                 net=self.net(),
                 status=self.status(),
-                peer=self.cfg.get("peer"),
+                open=bool(getattr(self.args, "open_link", False)),
                 owner=self.cfg.get(self.owner_key),
                 **(
                     {
@@ -663,6 +766,7 @@ class Board:
                     self.commands,
                     self.media.ble_worker,
                     self.tick,
+                    self.pairing_watch,
                     self.stop.wait,
                 )
             ]

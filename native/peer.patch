@@ -46,3 +46,39 @@
  
      if (httpd->server_fd4 != -1 && listen(httpd->server_fd4, backlog) == -1) {
          logger_log(httpd->logger, LOGGER_ERR, "Error listening to IPv4 socket");
+--- a/lib/dns_sd/dns_sd.c
++++ b/lib/dns_sd/dns_sd.c
+@@ -258,6 +258,9 @@
+ #endif
+     free(dnssd);
+ }
++extern char manina_dns_host[];
++extern uint32_t manina_dns_interface;
++
+ int
+ dnssd_register_raop(dnssd_t *dnssd_public, unsigned short port)
+ {
+@@ -341,9 +344,9 @@
+     dnssd->TXTRecordSetValue(&dnssd->raop_record, "pk", strlen(dnssd_public->pk), dnssd_public->pk);
+ 
+     /* Register the service */
+-    DNSServiceErrorType retval = dnssd->DNSServiceRegister(&dnssd->raop_service, flags, interface_index,
++    DNSServiceErrorType retval = dnssd->DNSServiceRegister(&dnssd->raop_service, flags, manina_dns_interface ? manina_dns_interface : interface_index,
+                                                           servname, "_raop._tcp",
+-                                                          NULL, NULL,
++                                                          NULL, *manina_dns_host ? manina_dns_host : NULL,
+                                                           htons(port),
+                                                           dnssd->TXTRecordGetLength(&dnssd->raop_record),
+                                                           dnssd->TXTRecordGetBytesPtr(&dnssd->raop_record),
+@@ -420,9 +423,9 @@
+     dnssd->TXTRecordSetValue(&dnssd->airplay_record, "vv", strlen(AIRPLAY_VV), AIRPLAY_VV);
+ 
+     /* Register the service */
+-    DNSServiceErrorType retval = dnssd->DNSServiceRegister(&dnssd->airplay_service, flags, interface_index,
++    DNSServiceErrorType retval = dnssd->DNSServiceRegister(&dnssd->airplay_service, flags, manina_dns_interface ? manina_dns_interface : interface_index,
+                                                            dnssd_public->name, "_airplay._tcp",
+-                                                           NULL, NULL,
++                                                           NULL, *manina_dns_host ? manina_dns_host : NULL,
+                                                            htons(port),
+                                                            dnssd->TXTRecordGetLength(&dnssd->airplay_record),
+                                                            dnssd->TXTRecordGetBytesPtr(&dnssd->airplay_record),

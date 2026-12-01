@@ -1,6 +1,9 @@
 // GPL-3.0. Adapted from the UxPlay callback API. stdout is a private framed pipe.
 #include <arpa/inet.h>
 #include <errno.h>
+#include <dns_sd.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -14,6 +17,42 @@
 static _Atomic uint32_t owner;
 static FILE *media;
 static pthread_mutex_t output = PTHREAD_MUTEX_INITIALIZER;
+char manina_dns_host[64];
+uint32_t manina_dns_interface;
+
+// The sender is admitted by its LAN IPv4. Give it an A-only Bonjour target on
+// the same interface, even when the Mac also advertises IPv6 or VPN addresses.
+static void record_registered(DNSServiceRef ref, DNSRecordRef record, DNSServiceFlags flags,
+                              DNSServiceErrorType error, void *ctx) {
+    if (error) _exit(1);
+}
+
+static DNSServiceRef publish_address(const char *ip, const unsigned char mac[6]) {
+    struct in_addr addr;
+    struct ifaddrs *interfaces;
+    if (inet_pton(AF_INET, ip, &addr) != 1 || getifaddrs(&interfaces)) return NULL;
+    for (struct ifaddrs *i = interfaces; i; i = i->ifa_next) {
+        if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET &&
+            ((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr == addr.s_addr) {
+            manina_dns_interface = if_nametoindex(i->ifa_name);
+            break;
+        }
+    }
+    freeifaddrs(interfaces);
+    if (!manina_dns_interface) return NULL;
+    snprintf(manina_dns_host, sizeof(manina_dns_host), "manina-%02x%02x%02x%02x%02x%02x.local.",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    DNSServiceRef service = NULL;
+    DNSRecordRef record;
+    if (DNSServiceCreateConnection(&service)) return NULL;
+    if (DNSServiceRegisterRecord(service, &record, kDNSServiceFlagsUnique, manina_dns_interface,
+        manina_dns_host, kDNSServiceType_A, kDNSServiceClass_IN, sizeof(addr), &addr, 120,
+        record_registered, NULL)) {
+        DNSServiceRefDeallocate(service);
+        return NULL;
+    }
+    return service;
+}
 
 int manina_peer_allowed(const struct sockaddr_storage *addr) {
     if (addr->ss_family != AF_INET) return 0;
@@ -55,13 +94,15 @@ static void client(void *ctx, char *id, char *model, char *name, bool *admit) {
 static void quiet(void *ctx, int level, const char *msg) {}
 
 int main(int argc, char **argv) {
-    if (argc != 7) return 2;  // name, persistent MAC, key file, width, height, fps
+    if (argc != 7 && argc != 8) return 2;  // name, MAC, key, width, height, fps, optional LAN IPv4
     unsigned char mac[6];
     if (sscanf(argv[2], "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx", &mac[0], &mac[1], &mac[2],
                &mac[3], &mac[4], &mac[5]) != 6) return 2;
     media = fdopen(dup(STDOUT_FILENO), "wb");
     if (!media || !freopen("/dev/null", "w", stdout)) return 1;
     signal(SIGPIPE, SIG_IGN);
+    DNSServiceRef address = argc == 8 ? publish_address(argv[7], mac) : NULL;
+    if (argc == 8 && !address) return 1;
     atomic_store(&owner, htonl(INADDR_LOOPBACK));
     raop_callbacks_t cb = {.audio_process=audio, .video_process=video,
         .video_set_codec_and_size=codec, .mirror_video_running=running, .video_reset=reset, .conn_init=connected,
@@ -88,10 +129,11 @@ int main(int argc, char **argv) {
 
     // Commands are short complete lines sent atomically by our single pipe writer.
     setvbuf(stdin, NULL, _IONBF, 0);
-    struct pollfd fds[3] = {{STDIN_FILENO, POLLIN, 0},
-        {dnssd_get_service_fd(dns, 0), POLLIN, 0}, {dnssd_get_service_fd(dns, 1), POLLIN, 0}};
+    struct pollfd fds[4] = {{STDIN_FILENO, POLLIN, 0},
+        {dnssd_get_service_fd(dns, 0), POLLIN, 0}, {dnssd_get_service_fd(dns, 1), POLLIN, 0},
+        {address ? DNSServiceRefSockFD(address) : -1, POLLIN, 0}};
     for (;;) {
-        if (poll(fds, 3, -1) < 0) { if (errno == EINTR) continue; break; }
+        if (poll(fds, 4, -1) < 0) { if (errno == EINTR) continue; break; }
         if (fds[0].revents) {
             char line[100], ip[INET_ADDRSTRLEN];
             int w, h, fps;
@@ -107,8 +149,10 @@ int main(int argc, char **argv) {
             }
         }
         for (int i=1; i<3; i++) if (fds[i].revents && dnssd_process_service(dns, i-1)) return 1;
+        if (fds[3].revents && DNSServiceProcessResult(address)) return 1;
     }
     raop_destroy(r);
     dnssd_destroy(dns);
+    if (address) DNSServiceRefDeallocate(address);
     return 0;
 }

@@ -14,7 +14,7 @@ mv -f .build/receiver.new .build/receiver
 app=".build/Manina Mac.app"
 mkdir -p "$app/Contents/MacOS"
 cp native/Info.plist "$app/Contents/Info.plist"
-swiftc -O native/Classic.swift native/main.swift -o "$app/Contents/MacOS/Radio" \
+swiftc -O native/main.swift -o "$app/Contents/MacOS/Radio" \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker native/Info.plist
 codesign --force --sign - "$app"
 if command -v uv >/dev/null; then

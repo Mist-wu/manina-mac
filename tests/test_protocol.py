@@ -9,12 +9,13 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from manina.hid import CH9329, InputError, Pointer, keyboard
 from manina.service import RADIO, ROOT
-from manina.video import STARTCODE, Media, mac
+from manina.video import CONFIG, IDR, RESUME, SNAP, STARTCODE, Media, mac
 
 TOKEN = "00112233445566778899aabbccddeeff"
 NONCE = "0f0e0d0c0b0a09080706050403020100"
@@ -39,7 +40,6 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
         try:
             # Exercise the native state loop without starting BLE advertising.
             for request in [
-                {"op": "peer", "peer": "02:00:00:00:00:01"},
                 *(
                     {"op": "state", "session": 0, "ble": enabled}
                     for enabled in (True, True, False, True, True)
@@ -51,7 +51,6 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
                     event = json.loads(
                         await asyncio.wait_for(radio.stdout.readline(), 5)
                     )
-                    self.assertEqual(event["attempts"], 0)
                     self.assertFalse(event["ready"])
                     if not request["ble"]:
                         self.assertFalse(event["listening"])
@@ -136,6 +135,60 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(media.owner, peer)
                 self.assertEqual(media.cached(), cached)
                 self.assertIsNone(media.link)
+
+    async def test_snapshot_after_stop_and_first_keyframe_after_restart(self):
+        m = self.media
+        m.model = "iPhone16,2"
+        m.begin_mirror()
+        self.assertEqual(m.model, "iPhone16,2")
+        m.accept_video(CODE + b"\x41\xaa")
+        with self.assertRaisesRegex(InputError, "waiting for keyframe"):
+            await m.snap()
+        m.accept_video(CODE + b"\x67\x42" + CODE + b"\x68\x10" + CODE + b"\x65\x88")
+        cached, last = m.cached(), m.last_frame
+        m.end_mirror()
+        self.assertEqual((m.ap, m.model, m.last_frame), ("idle", "", last))
+        self.assertEqual([unit.flags for unit in cached], [CONFIG, IDR])
+        m.send_ble = AsyncMock()
+        await m.snap()
+        m.send_ble.assert_awaited_once_with(cached, SNAP)
+        m.begin_mirror()
+        self.assertEqual(m.cached(), [])
+        with self.assertRaisesRegex(InputError, "no video"):
+            await m.snap()
+
+    async def test_frozen_gop_and_resume_at_live_edge(self):
+        m = self.media
+        m.link = Mock(sound=False, resume_next=False, following=False)
+        m.send_tcp = Mock(return_value=True)
+        with patch("manina.video.MAX_CACHE", 12), patch("manina.video.MAX_TAIL", 12):
+            m.accept_video(CODE + b"\x67\x42" + CODE + b"\x68\x10" + CODE + b"\x65\x88")
+            for i in (1, 2):
+                m.accept_video(CODE + bytes([0x41, i]))
+            self.assertTrue(m.frozen)
+            self.assertEqual(m.gop_bytes, 12)
+            self.assertEqual(m.cached(), [])
+            with self.assertRaisesRegex(InputError, "video frozen"):
+                await m.snap()
+            m.replay_tcp(m.gop[-1].ms)
+            self.assertEqual(m.send_tcp.call_args_list[-2].args, ([m.tail[0]], RESUME))
+            m.replay_tcp(m.tail[-1].ms)
+            self.assertTrue(m.link.resume_next)
+            m.accept_video(CODE + b"\x41\x03")
+            self.assertEqual(m.send_tcp.call_args.args, ([m.tail[-1]], RESUME))
+            self.assertFalse(m.link.resume_next)
+            m.accept_video(CODE + b"\x41\x04")
+            self.assertTrue(m.tail_trimmed)
+            m.replay_tcp(m.gop[-1].ms)
+            self.assertFalse(m.link.following)
+            m.send_tcp.reset_mock()
+            m.accept_video(CODE + b"\x41\x05")
+            m.send_tcp.assert_not_called()
+            m.accept_video(CODE + b"\x65\x06")
+            self.assertTrue(m.link.following)
+            self.assertFalse(m.frozen)
+            self.assertFalse(m.tail)
+            m.send_tcp.assert_called_once()
 
     async def test_hid(self):
         calls = []

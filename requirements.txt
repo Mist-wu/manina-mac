@@ -2,3 +2,4 @@ cryptography==49.0.0
 pyserial==3.5
 bumble==0.0.236
 libusb1==3.4.0
+pillow==13.0.0

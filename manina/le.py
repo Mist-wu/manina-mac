@@ -415,12 +415,15 @@ class BoardPeripheral:
                 if self.ready
                 else "waiting for encrypted HID subscription",
                 listening=self.ble,
-                attempts=0,
             )
             if self.active and self.app[3].handle in self.subscriptions:
                 compact = self.status.copy()
                 for key in (
                     "name",
+                    "udp",
+                    "kbps",
+                    "idr",
+                    "ovf",
                     "fps",
                     "gop",
                     "vage",

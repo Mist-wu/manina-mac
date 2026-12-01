@@ -10,9 +10,10 @@ import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
 
+from .agent import ask, run
 from .service import (
-    RADIO,
     ROOT,
     SOCKET,
     STATE,
@@ -56,18 +57,22 @@ def main():
         p.add_argument(
             "--radio",
             type=radio_selector,
-            help="auto, usb:INDEX (combined GATT/HID), or macos (diagnostics)",
-        )
-        p.add_argument(
-            "--bt-peer",
-            dest="peer",
-            type=peer_addr,
-            help="paired iPhone Classic Bluetooth address",
+            help="auto, macos (built-in Bluetooth), or usb:INDEX (dedicated controller)",
         )
         p.add_argument(
             "--serial", help="CH9329 UART device, e.g. /dev/cu.usbserial-123"
         )
         p.add_argument("--baud", type=int, choices=[9600, 19200, 38400, 57600, 115200])
+        p.add_argument(
+            "--standalone",
+            action="store_true",
+            help="no app: accept AirPlay from the phone that was connected last",
+        )
+        p.add_argument(
+            "--open-link",
+            action="store_true",
+            help="macos radio: serve the app without BLE link encryption",
+        )
         p.add_argument("--interface", help="physical LAN interface, e.g. en0")
         p.add_argument(
             "--airplay-peer",
@@ -78,89 +83,61 @@ def main():
     for name, help_ in [
         ("status", "print live state"),
         ("stop", "stop service"),
-        ("peers", "list paired Bluetooth devices"),
-        ("pair", "choose a Classic Bluetooth target in macOS"),
-        ("connect-hid", "request one Classic keyboard/mouse connection"),
-        (
-            "target-from-usb",
-            "select the Bluetooth address of the single trusted USB iPhone",
-        ),
-        ("forget", "clear the saved app owner and Classic target"),
+        ("forget", "clear the saved phone, so another one can pair"),
+        ("monitor", "watch the live state in the terminal"),
     ]:
         action.add_parser(name, help=help_)
+    send = action.add_parser(
+        "input", help="send one board input command, e.g. move 120 300"
+    )
+    send.add_argument("line", nargs="+")
+    shot = action.add_parser("frame", help="save the mirrored screen as a JPEG file")
+    shot.add_argument("path", type=Path)
+    agent = action.add_parser(
+        "agent", help="let the Mac carry out a task on the mirrored iPhone"
+    )
+    agent.add_argument("goal")
+    agent.add_argument("--steps", type=int, default=30, help="most actions to take")
     args = parser.parse_args()
     os.umask(0o077)
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if args.cmd == "input":
+        print(ask("input " + " ".join(args.line)))
+        return
+    if args.cmd == "monitor":
+        from .monitor import run as watch
+
+        watch()
+        return
+    if args.cmd == "frame":
+        ask(f"frame {args.path.resolve()}")
+        return
+    if args.cmd == "agent":
+        run(args.goal, args.steps)
+        return
     if args.cmd == "run":
         while True:
             board = Board(args)
             asyncio.run(board.run())
             if not board.restart:
                 return
-    if args.cmd == "peers":
-        return subprocess.run([RADIO, "--list"], check=False).returncode
-    if args.cmd in ("pair", "target-from-usb", "forget"):
-        address = None
-        if args.cmd == "pair":
-            result = subprocess.run(
-                [RADIO, "--pair"], capture_output=True, text=True, check=False
-            )
-            if result.returncode or not result.stdout.strip():
-                raise RuntimeError("No paired target selected.")
-            address = peer_addr(result.stdout.strip().splitlines()[-1])
-        elif args.cmd == "target-from-usb":
-            devices = subprocess.check_output(["idevice_id", "-l"], text=True).split()
-            if len(devices) != 1:
-                raise RuntimeError("Connect exactly one trusted USB iPhone.")
-            r = subprocess.run(
-                ["idevicepair", "-u", devices[0], "validate"],
-                capture_output=True,
-                timeout=6,
-                check=False,
-            )
-            if r.returncode:
-                raise RuntimeError("Unlock the iPhone and trust this Mac.")
-            addr = subprocess.check_output(
-                ["ideviceinfo", "-u", devices[0], "-k", "BluetoothAddress"],
-                text=True,
-                timeout=6,
-            )
-            address = peer_addr(addr.strip())
-        if address:
-            with contextlib.suppress(ConnectionRefusedError, FileNotFoundError):
-                result = control("peer " + address)
-                if not result["bluetooth_target_configured"]:
-                    raise RuntimeError(
-                        "Restart the service to load the updated target selection."
-                    )
-                print("Bluetooth target selected.")
-                return
+    if args.cmd == "forget":
         with (STATE / "service.lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as e:
                 raise RuntimeError("Stop the service with ./board stop first.") from e
             cfg = cfg_read()
-            if address:
-                cfg["peer"] = address
-            else:
-                cfg.pop("peer", None)
-                cfg.pop("owner", None)
-                clear_le_pairing(cfg)
+            cfg.pop("peer", None)
+            cfg.pop("owner", None)
+            clear_le_pairing(cfg)
             cfg_save(cfg)
         return
-    if args.cmd in ("status", "stop", "connect-hid"):
+    if args.cmd in ("status", "stop"):
         try:
             state = control(args.cmd)
         except (ConnectionRefusedError, FileNotFoundError):
-            if args.cmd == "connect-hid":
-                raise RuntimeError("Start the service with ./board start first.")
             print("stopped")
-            return
-        if args.cmd == "connect-hid":
-            if state.get("error"):
-                raise RuntimeError(state["error"])
-            print("Connection request sent. Check ./board status for the result.")
             return
         if args.cmd == "stop":
             for _ in range(60):

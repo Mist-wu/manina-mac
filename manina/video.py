@@ -17,6 +17,9 @@ from .hid import InputError
 START, END, IDR, CONFIG, BENCH, SNAP, RESUME, AUDIO = (1 << n for n in range(8))
 STARTCODE = re.compile(b"\x00\x00(?:\x00)?\x01")
 MAX_CACHE = 8 << 20
+MAX_TAIL = 2 << 20
+MAX_AUS = 16384
+TAIL_AUS = 8192
 
 
 @dataclass(frozen=True)
@@ -24,6 +27,7 @@ class Unit:
     flags: int
     ms: int
     data: bytes
+    unreferenced: bool = False
 
 
 def mac(token, message):
@@ -38,6 +42,8 @@ class Link:
         self.audio = False
         self.sound = False
         self.audio_seq = 0
+        self.following = False
+        self.resume_next = False
 
     def record(self, data):
         self.writer.write(struct.pack("<H", len(data)) + self.crypt.update(data))
@@ -55,6 +61,8 @@ class Media:
         self.link = None
         self.seq = 0
         self.received_frames = 0
+        self.overflows = 0
+        self.latest_ts = -1
         self.mtu = 20
         self.pinned_owner = pinned_owner
         self.owner = pinned_owner
@@ -68,17 +76,35 @@ class Media:
         self.reset()
 
     def reset(self):
-        self.epoch += 1
-        self.clear_queue()
+        self.end_mirror()
         self.config = b""
         self.gop = []
         self.gop_bytes = 0
         self.frozen = False
+        self.tail = deque()
+        self.tail_bytes = 0
+        self.tail_trimmed = False
         self.last_frame = None
-        self.latest_ts = -1
+        self.last_idr = None
+        self.idr_ms = 0
+        self.window_start = time.monotonic()
+        self.window_bytes = self.window_frames = self.kbps = 0
+        self.fps = 0.0
+        self.ble_following = False
+        if self.link:
+            self.link.following = self.link.resume_next = False
+
+    def begin_mirror(self):
+        model = self.model
+        self.reset()
+        self.model = model
+        self.ap = "connected"
+
+    def end_mirror(self):
+        self.epoch += 1
+        self.clear_queue()
         self.ap = "idle"
         self.model = ""
-        self.need_key = True
         if self.sound_timer:
             self.sound_timer.cancel()
             self.sound_timer = None
@@ -109,6 +135,14 @@ class Media:
             self.bytes_queued += len(unit.data)
         self.wanted.set()
 
+    def restart_ble(self):
+        self.epoch += 1
+        self.clear_queue()
+        units = self.cached()
+        self.ble_following = bool(units) and self.streaming
+        if self.ble_following:
+            self.enqueue(units)
+
     def accept_video(self, data):
         nals = [n for n in STARTCODE.split(data)[1:] if n]
         if not nals:
@@ -116,7 +150,12 @@ class Media:
         cfg = b"".join(b"\0\0\0\1" + n for n in nals if n[0] & 31 in (7, 8))
         if cfg and cfg != self.config:
             self.config, self.gop, self.gop_bytes = cfg, [], 0
-            self.need_key = True
+            self.frozen = False
+            self.tail.clear()
+            self.tail_bytes = 0
+            self.tail_trimmed = self.ble_following = False
+            if self.link:
+                self.link.following = self.link.resume_next = False
         content = [n for n in nals if n[0] & 31 not in (7, 8)]
         if not any(n[0] & 31 in (1, 5) for n in content):
             return
@@ -130,42 +169,99 @@ class Media:
             IDR if key else 0,
             stamp & 0xFFFFFFFF,
             b"".join(b"\0\0\0\1" + n for n in content),
+            not key and all(not n[0] & 0x60 for n in content if n[0] & 31 == 1),
         )
+        self.window_frames += 1
+        self.window_bytes += len(unit.data)
+        elapsed = self.last_frame - self.window_start
+        if elapsed >= 1:
+            self.kbps = int(self.window_bytes * 8 / (1000 * elapsed))
+            self.fps = round(self.window_frames / elapsed, 1)
+            self.window_start = self.last_frame
+            self.window_bytes = self.window_frames = 0
         if key:
             self.gop, self.gop_bytes, self.frozen = [], 0, False
+            self.tail.clear()
+            self.tail_bytes = 0
+            self.tail_trimmed = False
+            if self.last_idr is not None:
+                self.idr_ms = int(1000 * (self.last_frame - self.last_idr))
+            self.last_idr = self.last_frame
             if not self.config:
                 return
-            self.need_key = False
-        if self.need_key:
+        elif not self.gop:
             return
-        if self.gop_bytes + len(unit.data) > MAX_CACHE:
-            self.gop, self.gop_bytes, self.frozen = [], 0, True
-        if not self.frozen:
-            self.gop.append(unit)
-            self.gop_bytes += len(unit.data)
+        self.cache_unit(unit)
         units = [Unit(CONFIG, unit.ms, self.config), unit] if key else [unit]
         if self.link:
-            self.send_tcp(units)
+            if key:
+                self.link.following = True
+                self.link.resume_next = False
+            if self.link.following:
+                self.send_tcp(units, RESUME if self.link.resume_next else 0)
+                self.link.resume_next = False
         elif self.streaming:
-            if self.bytes_queued + len(data) > 2 << 20:
+            if self.bytes_queued + len(data) > MAX_TAIL:
                 self.clear_queue()
-                self.need_key = not key
-            if not self.need_key:
+                self.ble_following = False
+            if key:
+                self.ble_following = True
+            if self.ble_following:
                 self.enqueue(units)
 
-    def cached(self, at=None):
-        if not self.gop:
+    def cache_unit(self, unit):
+        size = len(unit.data)
+        if not self.frozen:
+            if self.gop_bytes + size > MAX_CACHE or len(self.gop) >= MAX_AUS:
+                self.gop = [u for u in self.gop[:-1] if not u.unreferenced] + self.gop[
+                    -1:
+                ]
+                self.gop_bytes = sum(len(u.data) for u in self.gop)
+            if self.gop_bytes + size <= MAX_CACHE and len(self.gop) < MAX_AUS:
+                self.gop.append(unit)
+                self.gop_bytes += size
+                return
+            self.overflows += 1
+            self.frozen = bool(self.gop)
+            if not self.frozen:
+                return
+        self.tail.append(unit)
+        self.tail_bytes += size
+        while self.tail_bytes > MAX_TAIL or len(self.tail) > TAIL_AUS:
+            self.tail_bytes -= len(self.tail.popleft().data)
+            self.tail_trimmed = True
+
+    def backlog(self):
+        """Everything a new decoder needs to reach the current picture, or None when that is not held."""
+        if not self.gop or not self.config or (self.frozen and self.tail_trimmed):
+            return None
+        return self.config + b"".join(u.data for u in [*self.gop, *self.tail])
+
+    def cached(self):
+        if not self.gop or self.frozen:
             return []
-        if at is not None:
-            for i, unit in enumerate(self.gop):
-                if unit.ms == at:
-                    tail = self.gop[i + 1 :]
-                    if tail:
-                        first, *rest = tail
-                        return [Unit(first.flags | RESUME, first.ms, first.data), *rest]
-                    # At the live edge: replay from IDR; this also sets up a fresh decoder.
-                    break
         return [Unit(CONFIG, self.gop[0].ms, self.config), *self.gop]
+
+    def replay_tcp(self, at):
+        link = self.link
+        link.resume_next = False
+        if at is not None:
+            history = (
+                list(self.tail) if self.tail_trimmed else self.gop + list(self.tail)
+            )
+            for i, unit in enumerate(history):
+                if unit.ms == at:
+                    link.following = True
+                    tail = history[i + 1 :]
+                    if tail:
+                        self.send_tcp(tail[:1], RESUME)
+                        self.send_tcp(tail[1:])
+                    else:
+                        link.resume_next = True
+                    return
+        units = self.cached()
+        link.following = bool(units)
+        self.send_tcp(units)
 
     def chunks(self, unit, room, flags):
         body = struct.pack("<I", unit.ms) + unit.data
@@ -209,20 +305,23 @@ class Media:
             while self.frames:
                 unit = self.frames.popleft()
                 self.bytes_queued -= len(unit.data)
+                epoch = self.epoch
                 try:
                     await self.send_ble([unit])
                 except InputError:
-                    self.clear_queue()
+                    if self.epoch == epoch:
+                        self.clear_queue()
+                        self.ble_following = False
                     break
 
     async def snap(self):
         units = self.cached()
         if not units:
-            raise InputError(
-                "video frozen (restart screen mirroring)"
-                if self.frozen
-                else "no video (start screen mirroring)"
-            )
+            if self.frozen:
+                raise InputError("video frozen (restart screen mirroring)")
+            if self.ap == "streaming":
+                raise InputError("waiting for keyframe")
+            raise InputError("no video (start screen mirroring)")
         if self.link:
             if not self.send_tcp(units, SNAP):
                 raise InputError("video send failed")
@@ -300,13 +399,15 @@ class Media:
             local = Link(writer, self.token, nonce)
             if self.link:
                 self.link.writer.close()
+            if self.owner is not None and self.owner != peer:
+                self.reset()
             self.link = local
             self.epoch += 1
             self.clear_queue()
             self.owner = peer
             self.set_owner(self.owner)
             local.record(b"")
-            self.send_tcp(self.cached(at))
+            self.replay_tcp(at)
             while self.link is local:
                 cmd = await line(9)
                 if self.link is not local:
@@ -318,10 +419,8 @@ class Media:
                 elif cmd == ["resync"] or cmd[:1] == ["resume"]:
                     if cmd[0] == "resume":
                         local.record(b"")
-                    self.send_tcp(
-                        self.cached(
-                            int(cmd[2]) if len(cmd) == 3 and cmd[1] == "at" else None
-                        )
+                    self.replay_tcp(
+                        int(cmd[2]) if len(cmd) == 3 and cmd[1] == "at" else None
                     )
                 else:
                     break
@@ -332,7 +431,7 @@ class Media:
             if local is not None and self.link is local:
                 self.link = None
                 if self.streaming:
-                    self.enqueue(self.cached())
+                    self.restart_ble()
             writer.close()
             try:
                 await writer.wait_closed()
