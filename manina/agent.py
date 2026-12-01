@@ -54,6 +54,12 @@ N. Tap <what to tap, as it looks on screen>
 N. Type "<exact text>"
 N. Swipe up|down|left|right to <purpose>
 The keyboard types ASCII only; a Type step holds text the goal asks for."""
+TAP_VERB = r"(?i)^\s*(?:tap|click|press|点击|轻点)\s*"
+# Steps that publish, send, pay or delete are the user's to take, as in the original app.
+FINAL = re.compile(
+    r"(?i)\b(?:publish|post|submit|send|confirm|pay|purchase|delete)\b"
+    r"|发布|发表|提交|发送|确认发布|删除|付款|支付|下单"
+)
 FLICKS = {
     "SWIPE_UP": (0, -450),
     "SWIPE_DOWN": (0, 450),
@@ -397,12 +403,16 @@ def run(goal, limit=30):
     history = []
     texts = dict(steps)
     due = 0  # the first plan step not carried out yet
+    idle = 0  # rounds in a row without an action
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "screen.jpg"
         picture = screen(path)
         for turn in range(1, limit + 1):
             answers = jev(key, goal, steps, history, picture)
-            step = (answers.get("step") or {}).get("choice", "other")
+            chosen = answers.get("step") or {}
+            step = chosen.get("choice", "other")
+            if (chosen.get("probabilities") or {}).get(step, 0) < 0.5:
+                step = "other"  # a guess among many steps: keep to the plan's own order
             operation = answers.get("operation") or {}
             op = operation.get("choice", "WAIT")
             p = (operation.get("probabilities") or {}).get(op, 0)
@@ -416,14 +426,36 @@ def run(goal, limit=30):
             text = list(texts.values())[due] if due < len(texts) else ""
             if not sure and (planned := verb(text)):
                 # Jev is unsure what to do, and the plan says it outright.
-                op, sure = planned, planned != "TAP" or bool(box) and p >= TAP_FLOOR
+                op, sure = planned, planned != "TAP"
+                if planned == "TAP":
+                    # One plain question finds what the three questions together did not
+                    # (2026-12-01: the Moments camera icon, 0.05 in box_now, found at once alone).
+                    target = re.sub(TAP_VERB, "", text).strip()
+                    if spot := locate(key, picture, target):
+                        box = {
+                            "left": spot[0] / 1000,
+                            "right": spot[0] / 1000,
+                            "top": spot[1] / 1000,
+                            "bottom": spot[1] / 1000,
+                        }
+                        p, sure = TAP_FLOOR, True
             say(f"{turn}: {step} {op} p={p:.2f} {text}")
             if step == "done" or (op == "DONE" and p >= OTHER_FLOOR):
                 say("done")
                 return True
+            if sure and verb(text) == op and FINAL.search(text):
+                say(f"stopped: 「{text}」会发布、发送、付款或删除，留给你自己确认")
+                return False
+            if sure and op == "TYPE" and not quoted(text).isascii():
+                say("stopped: 键盘只能键入 ASCII，这一步的文字需要你输入或改用原版 App")
+                return False
             line = act(op, text, box, key, path) if sure else None
             if line and verb(text) == op:
                 due += 1
+            idle = idle + 1 if line is None else 0
+            if idle == 5:
+                say(f"stopped: 连续 5 轮找不到该做什么（卡在「{text or step}」）")
+                return False
             if line is None:
                 line = '{"action": "wait"}'
             time.sleep(1.5)
