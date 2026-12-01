@@ -5,8 +5,7 @@ import IOBluetooth
 // The BLE board connection and the Classic HID channels use independent identifiers.
 final class Classic: NSObject, IOBluetoothL2CAPChannelDelegate, IOBluetoothDeviceAsyncCallbacks {
   private var record: IOBluetoothSDPServiceRecord?
-  private var listeners: [IOBluetoothUserNotification] = []
-  private var pairingWindowOpened = false
+  private var listeners: [BluetoothL2CAPPSM: IOBluetoothUserNotification] = [:]
   private var control: IOBluetoothL2CAPChannel?
   private var interrupt: IOBluetoothL2CAPChannel?
   private var device: IOBluetoothDevice?
@@ -24,6 +23,7 @@ final class Classic: NSObject, IOBluetoothL2CAPChannelDelegate, IOBluetoothDevic
     if target != nil { detail = "waiting for explicit connect-hid" }
   }
   var ready: Bool { active && opening == nil && interrupt != nil && control != nil }
+  var listening: Bool { record != nil && listeners.count == 2 }
 
   static let descriptor = Data([
     0x05, 1, 0x09, 6, 0xA1, 1, 0x85, 1, 0x05, 7, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0, 0x25, 1,
@@ -57,7 +57,8 @@ final class Classic: NSObject, IOBluetoothL2CAPChannelDelegate, IOBluetoothDevic
         [num(0x22, 1), ["DataElementType": 4, "DataElementValue": Self.descriptor]]
       ],
       "0207 - HIDLANGIDBaseList": [[num(0x0409), num(0x0100)]],
-      "020A - HIDRemoteWake": false, "020D - HIDNormallyConnectable": true,
+      "020A - HIDRemoteWake": false, "020B - HIDProfileVersion": num(0x0100),
+      "020C - HIDSupervisionTimeout": num(0x1F40), "020D - HIDNormallyConnectable": true,
       "020E - HIDBootDevice": false,
     ]
     record = IOBluetoothSDPServiceRecord.publishedServiceRecord(with: attrs)
@@ -68,14 +69,14 @@ final class Classic: NSObject, IOBluetoothL2CAPChannelDelegate, IOBluetoothDevic
     if !value {
       clear()
       close()
-      listeners.forEach { $0.unregister() }
+      listeners.values.forEach { $0.unregister() }
       listeners.removeAll()
       record?.remove()
       record = nil
-      pairingWindowOpened = false
       detail = target == nil ? "no selected target" : "waiting for explicit connect-hid"
     }
     active = value
+    if value, target != nil { listen() }
   }
   func tick() {
     if let since = opening, Date().timeIntervalSince(since) > 12 {
@@ -83,28 +84,25 @@ final class Classic: NSObject, IOBluetoothL2CAPChannelDelegate, IOBluetoothDevic
       close()
     }
   }
-  func connectOnce() {
-    guard active, let target, !ready, opening == nil else { return }
-    attempts += 1
+  private func listen() {
     guard publish() else {
       detail = "SDP publication failed"
       return
     }
-    if listeners.isEmpty {
-      for psm: BluetoothL2CAPPSM in [17, 19] {
-        if let note = IOBluetoothL2CAPChannel.register(
-          forChannelOpenNotifications: self,
-          selector: #selector(incoming(_:channel:)), withPSM: psm,
-          direction: kIOBluetoothUserNotificationChannelDirectionIncoming)
-        {
-          listeners.append(note)
-        }
-      }
+    for psm: BluetoothL2CAPPSM in [17, 19] where listeners[psm] == nil {
+      listeners[psm] = IOBluetoothL2CAPChannel.register(
+        forChannelOpenNotifications: self,
+        selector: #selector(incoming(_:channel:)), withPSM: psm,
+        direction: kIOBluetoothUserNotificationChannelDirectionIncoming)
     }
-    if !pairingWindowOpened {
-      pairingWindowOpened = true
-      _ = IOBluetoothHostController.default()?.setClassOfDevice(0x05C0, forTimeInterval: 120)
-    }
+    if !listening { detail = "incoming HID channel registration failed" }
+  }
+  func connectOnce() {
+    guard active, let target, !ready, opening == nil else { return }
+    attempts += 1
+    if !listening { listen() }
+    guard record != nil else { return }
+    _ = IOBluetoothHostController.default()?.setClassOfDevice(0x05C0, forTimeInterval: 120)
     let canonical = target.uppercased().replacingOccurrences(of: "-", with: ":")
     // pairedDevices refreshes the Classic device cache in a newly launched helper.
     let devices = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? []

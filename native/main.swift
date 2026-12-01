@@ -38,7 +38,8 @@ final class Radio: NSObject, CBPeripheralManagerDelegate {
     pm.removeAllServices()
     let service = CBMutableService(type: uuid(0), primary: true)
     let defs: [(CBCharacteristicProperties, CBAttributePermissions)] = [
-      ([.write, .writeWithoutResponse], [.writeEncryptionRequired]), ([.notify], []),
+      ([.write, .writeWithoutResponse], [.writeEncryptionRequired]),
+      ([.notify], []),
       ([.read, .notify], [.readable]), ([.notify], []),
       ([.read, .write], [.readEncryptionRequired, .writeEncryptionRequired]),
     ]
@@ -68,6 +69,10 @@ final class Radio: NSObject, CBPeripheralManagerDelegate {
     _ pm: CBPeripheralManager, central c: CBCentral, didSubscribeTo ch: CBCharacteristic
   ) {
     subscribed[c.identifier, default: []].insert(ch.uuid)
+    if central == nil {
+      let count = subscribed[c.identifier]?.count ?? 0
+      emit(["event": "setup", "stage": "subscribed \(count)/3"])
+    }
   }
   func disconnected() {
     if central != nil {
@@ -87,7 +92,11 @@ final class Radio: NSObject, CBPeripheralManagerDelegate {
   ) {
     subscribed[c.identifier]?.remove(ch.uuid)
     if subscribed[c.identifier]?.isEmpty == true { subscribed.removeValue(forKey: c.identifier) }
-    if c.identifier == central?.identifier { disconnected() }
+    if c.identifier == central?.identifier {
+      disconnected()
+    } else if central == nil && subscribed[c.identifier] == nil {
+      emit(["event": "setup", "stage": "disconnected before encrypted configuration"])
+    }
   }
   func peripheralManager(_ pm: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
     let c = request.central
@@ -97,6 +106,10 @@ final class Radio: NSObject, CBPeripheralManagerDelegate {
         central == nil || central?.identifier == c.identifier,
         subscribed[c.identifier]?.isSuperset(of: [uuid(2), uuid(3), uuid(4)]) == true
       else {
+        let reason =
+          savedID != nil && savedID != c.identifier.uuidString
+          ? "configuration denied: different saved owner" : "configuration denied: setup incomplete"
+        emit(["event": "setup", "stage": reason])
         pm.respond(to: request, withResult: .insufficientAuthorization)
         return
       }
@@ -190,7 +203,10 @@ final class Radio: NSObject, CBPeripheralManagerDelegate {
       useBT = m["ble"] as? Bool == true
       bt.enable(useBT)
       bt.tick()
-      emit(["event": "hid", "ready": bt.ready, "detail": bt.detail, "attempts": bt.attempts])
+      emit([
+        "event": "hid", "ready": bt.ready, "detail": bt.detail, "attempts": bt.attempts,
+        "listening": bt.listening,
+      ])
       if let c = central, let ch = chars[3], pending == nil {
         var compact = status
         let keys = ["name", "fps", "gop", "vage", "h", "w", "ip", "src", "up", "ptr", "tchunk"]
