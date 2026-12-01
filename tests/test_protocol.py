@@ -1,0 +1,253 @@
+import asyncio
+import json
+import os
+import pty
+import shutil
+import struct
+import subprocess
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+from manina.hid import CH9329, InputError, Pointer, keyboard
+from manina.service import RADIO, ROOT
+from manina.video import Media, STARTCODE, mac
+
+TOKEN = "00112233445566778899aabbccddeeff"
+NONCE = "0f0e0d0c0b0a09080706050403020100"
+UPSTREAM = (
+    Path(os.environ.get("MANINA_UPSTREAM", ROOT.parent / "esp32-iphone-agent"))
+    / "ios/IPhoneAgent"
+)
+CODE = b"\0\0\0\1"
+
+
+class Protocol(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.owners = []
+        self.media = Media(None, self.owners.append, lambda: True, lambda: 1234)
+        self.media.token = TOKEN
+
+    @unittest.skipUnless(RADIO.exists(), "run ./build first")
+    async def test_status_never_starts_bluetooth_pairing(self):
+        radio = await asyncio.create_subprocess_exec(
+            RADIO, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE
+        )
+        try:
+            # Exercise the native state loop without starting BLE advertising.
+            for request in [
+                {"op": "peer", "peer": "02:00:00:00:00:01"},
+                *(
+                    {"op": "state", "session": 0, "ble": enabled}
+                    for enabled in (True, True, False, True, True)
+                ),
+            ]:
+                radio.stdin.write(json.dumps(request).encode() + b"\n")
+                await radio.stdin.drain()
+                if request["op"] == "state":
+                    event = json.loads(
+                        await asyncio.wait_for(radio.stdout.readline(), 5)
+                    )
+                    self.assertEqual(event["attempts"], 0)
+                    self.assertFalse(event["ready"])
+                    self.assertEqual(
+                        event["detail"], "waiting for explicit connect-hid"
+                    )
+        finally:
+            radio.stdin.close()
+            await asyncio.wait_for(radio.wait(), 5)
+
+    async def test_known_vectors(self):
+        self.assertEqual(
+            mac(TOKEN, "video " + NONCE).hex(),
+            "df20947056845d461c448d63b048d4ba21b3d9bf15ca7fda2be7177c74184655",
+        )
+        key = mac(TOKEN, "video key " + NONCE)[:16]
+        cipher = Cipher(algorithms.AES(key), modes.CTR(bytes(16))).encryptor()
+        self.assertEqual(
+            (
+                cipher.update(b"LAN video test: one stream, ")
+                + cipher.update(b"two records.")
+            ).hex(),
+            "b037da6112e1e944aa5fd0a4deeccaf1f01160c01da943a1d4cd0e907946ef384efbd4183b60b93d",
+        )
+
+    async def auth(self, port, valid=True):
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        w.write(b"chal\n")
+        self.assertEqual(await r.readexactly(6), b"\x24\0chal")
+        nonce = (await r.readexactly(32)).decode()
+        digest = mac(TOKEN, "video " + nonce).hex() if valid else "00" * 32
+        w.write(f"auth {digest}\n".encode())
+        self.assertEqual(await r.read(2), b"\0\0" if valid else b"")
+        return r, w, nonce
+
+    async def test_auth_and_reconnect(self):
+        async with await asyncio.start_server(
+            self.media.serve, "127.0.0.1", 0
+        ) as server:
+            p = server.sockets[0].getsockname()[1]
+            _, w, _ = await self.auth(p, False)
+            w.close()
+            self.assertIsNone(self.media.owner)
+            r, w, _ = await self.auth(p)
+            r2, w2, _ = await self.auth(p)
+            self.assertEqual(await r.read(), b"")
+            self.assertIsNotNone(self.media.link)
+            w2.write(b"ka\n")
+            self.assertEqual(await r2.readexactly(2), b"\0\0")
+            self.media.disconnect()
+            self.assertNotEqual(self.media.token, TOKEN)
+            self.assertEqual(await r2.read(), b"")
+            w.close()
+            w2.close()
+            await w.wait_closed()
+            await w2.wait_closed()
+
+    async def test_hid(self):
+        calls = []
+
+        async def send(r, d):
+            calls.append((r, d))
+
+        pointer = Pointer(send, lambda: "ble", lambda: False)
+        await pointer.run("move", "13 -11 8")
+        moves = [struct.unpack("<Bbbbb", d) for r, d in calls]
+        self.assertEqual(
+            (sum(m[1] for m in moves), sum(m[2] for m in moves)), (13, -11)
+        )
+        await pointer.run("press_for", "10")
+        await asyncio.sleep(0.03)
+        self.assertEqual(calls[-1], (2, bytes(5)))
+        self.assertEqual(keyboard("cmd+shift+a"), bytes([10, 0, 4, 0, 0, 0, 0, 0]))
+        await pointer.run("key", "eject")
+        self.assertEqual(calls[-2:], [(3, b"\xb8\0"), (3, b"\0\0")])
+        with self.assertRaises(InputError):
+            await pointer.run("type", "汉")
+
+    async def test_wch_serial(self):
+        master, slave = pty.openpty()
+        dev = CH9329(os.ttyname(slave), 9600)
+        captured = []
+
+        def chip():
+            f = os.fdopen(os.dup(master), "rb", buffering=0)
+            for cmd in (1, 2, 5, 4, 3):
+                head = f.read(5)
+                body = f.read(head[4] + 1)
+                captured.append(head + body)
+                data = b"\x30\1" + bytes(6) if cmd == 1 else bytes(1)
+                os.write(master, CH9329.frame(cmd | 128, data))
+            f.close()
+
+        t = threading.Thread(target=chip, daemon=True)
+        t.start()
+        try:
+            await dev.probe()
+            self.assertTrue(dev.ready)
+            await dev.report(1, keyboard("a"))
+            await dev.report(2, struct.pack("<Bbbbb", 1, -1, 2, 0, 0))
+            await dev.report(4, struct.pack("<BHHb", 0, 32767, 0, 0))
+            await dev.report(3, b"\xb8\0")
+            self.assertEqual(captured[0], bytes.fromhex("57 ab 00 01 00 03"))
+            self.assertEqual(captured[2][5:-1], bytes.fromhex("01 01 ff 02 00"))
+            self.assertEqual(captured[3][5:-1], bytes.fromhex("02 00 ff 0f 00 00 00"))
+            self.assertEqual(captured[4][5:-1], bytes.fromhex("02 80 00 00"))
+        finally:
+            if dev.device:
+                dev.device.close()
+            t.join(1)
+            os.close(master)
+            os.close(slave)
+
+    @unittest.skipUnless(
+        shutil.which("ffmpeg") and (UPSTREAM / "Video/VideoAssembler.swift").exists(),
+        "comparison needs ffmpeg and the original checkout",
+    )
+    async def test_original_app_decoder(self):
+        def run(args, **kwargs):
+            return subprocess.check_output(args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            await asyncio.to_thread(
+                run,
+                [
+                    "swiftc",
+                    ROOT / "tests/Decode.swift",
+                    UPSTREAM / "Video/VideoAssembler.swift",
+                    UPSTREAM / "Board/LanAuth.swift",
+                    UPSTREAM / "Board/BoardProtocol.swift",
+                    UPSTREAM / "Audio/AudioRecord.swift",
+                    "-o",
+                    tmp / "decode",
+                ],
+            )
+            stream = await asyncio.to_thread(
+                run,
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=480x320:rate=5",
+                    "-frames:v",
+                    "4",
+                    "-threads",
+                    "1",
+                    "-c:v",
+                    "libx264",
+                    "-x264-params",
+                    "aud=1:bframes=0",
+                    "-f",
+                    "h264",
+                    "pipe:1",
+                ],
+            )
+            (tmp / "original.h264").write_bytes(stream)
+            aus = []
+            for nal in filter(None, STARTCODE.split(stream)):
+                if nal[0] & 31 == 9:
+                    aus.append(bytearray())
+                aus[-1].extend(CODE + nal)
+            async with await asyncio.start_server(
+                self.media.serve, "127.0.0.1", 0
+            ) as server:
+                r, w, nonce = await self.auth(server.sockets[0].getsockname()[1])
+                w.write(b"audio\nka\n")
+                self.assertEqual(await r.readexactly(2), b"\0\0")
+                for au in aus:
+                    self.media.accept_video(au)
+                self.media.audio_frame(bytes([1, 2, 3, 4]), 480)
+                self.media.audio_end()
+                w.write(b"ka\n")
+                raw = bytearray()
+                while True:
+                    size = await asyncio.wait_for(r.readexactly(2), 3)
+                    n = int.from_bytes(size, "little")
+                    if not n:
+                        break
+                    raw.extend(size + await r.readexactly(n))
+                (tmp / "records").write_bytes(raw)
+                w.close()
+                await w.wait_closed()
+            out = await asyncio.to_thread(
+                run,
+                [tmp / "decode", tmp / "records", tmp / "decoded.h264", TOKEN, nonce],
+                text=True,
+            )
+            self.assertIn("0 chunk gaps", out)
+
+            def digest(path):
+                return run(
+                    ["ffmpeg", "-v", "error", "-i", path, "-f", "framemd5", "pipe:1"]
+                )
+
+            self.assertEqual(
+                digest(tmp / "original.h264"), digest(tmp / "decoded.h264")
+            )

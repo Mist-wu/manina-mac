@@ -1,0 +1,538 @@
+"""Single-owner macOS board service. Local pipes carry media and GATT messages."""
+
+import asyncio
+import base64
+import contextlib
+import fcntl
+import ipaddress
+import json
+from pathlib import Path
+import re
+import secrets
+import signal
+import struct
+import subprocess
+import time
+from collections import OrderedDict
+
+from .hid import CH9329, InputError, Pointer, numbers
+from .video import BENCH, Media, Unit
+
+ROOT = Path(__file__).resolve().parents[1]
+STATE = Path.home() / "Library/Application Support/ManinaMac"
+SOCKET = STATE / "control.sock"
+RADIO = ROOT / ".build/Manina Mac.app/Contents/MacOS/Radio"
+RECEIVER = ROOT / ".build/receiver"
+
+
+def cfg_read():
+    path = STATE / "config.json"
+    if path.exists():
+        return json.loads(path.read_text())
+    addr = bytes([2]) + secrets.token_bytes(5)
+    return {
+        "identity": addr.hex(":"),
+        "mode": "ble",
+        "pointer": "rel",
+        "w": 480,
+        "h": 1040,
+        "fps": 5,
+    }
+
+
+def cfg_save(cfg):
+    path = STATE / "config.tmp"
+    path.write_text(json.dumps(cfg, ensure_ascii=False))
+    path.replace(STATE / "config.json")
+
+
+def physical_network(interface=None):
+    if interface:
+        interfaces = [interface]
+    else:
+        listing = subprocess.check_output(
+            ["/usr/sbin/networksetup", "-listnetworkserviceorder"], text=True
+        )
+        interfaces = re.findall(r"Device: (en\d+)\)", listing)
+    for dev in interfaces:
+        r = subprocess.run(
+            ["/usr/sbin/ipconfig", "getifaddr", dev], capture_output=True, text=True
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            return str(ipaddress.IPv4Address(r.stdout.strip()))
+    raise RuntimeError(
+        "Mac has no LAN IPv4 address; connect Wi-Fi/Ethernet or pass --interface"
+    )
+
+
+async def write_pipe(child, data):
+    if child is None or child.returncode is not None:
+        raise RuntimeError("helper stopped")
+    child.stdin.write(data)
+    await child.stdin.drain()
+
+
+class Board:
+    def __init__(self, args):
+        self.cfg = cfg_read()
+        for field in ("peer", "serial", "interface", "ssid", "baud"):
+            val = getattr(args, field, None)
+            if val is not None:
+                self.cfg[field] = val
+        self.ip = physical_network(self.cfg.get("interface"))
+        self.ssid = self.cfg.get("ssid", "")
+        self.name = "Manina Mac " + self.cfg["identity"].replace(":", "")[-4:].upper()
+        self.usb = CH9329(self.cfg.get("serial"), self.cfg.get("baud", 9600))
+        self.bt_ready = self.linked = False
+        self.bt_detail = "starting"
+        self.bt_attempts = 0
+        self.began = time.monotonic()
+        self.media = Media(
+            self.ble_video, self.set_owner, lambda: self.linked, self.now_ms
+        )
+        self.pointer = Pointer(self.report, lambda: self.cfg["mode"], self.absolute)
+        self.radio = self.air = None
+        self.advertising = False
+        self.radio_state = "starting"
+        self.air_port = None
+        self.session = self.ticket = 0
+        self.pending = {}
+        self.sent = OrderedDict()
+        self.requests = asyncio.Queue(maxsize=64)
+        self.notify_lock = asyncio.Lock()
+        self.input_lock = asyncio.Lock()
+        self.running_command = None
+        self.stop = asyncio.Event()
+        self.restart = False
+
+    def now_ms(self):
+        return int((time.monotonic() - self.began) * 1000)
+
+    def absolute(self):
+        return self.cfg["mode"] == "usb" and self.cfg["pointer"] == "abs"
+
+    def status(self):
+        m = self.media
+        data = {
+            "hidm": self.cfg["mode"],
+            "usb": "ok" if self.usb.ready else "off",
+            "net": "sta",
+            "ip": self.ip,
+            "ap": m.ap,
+            "own": int(m.owner is not None),
+            "w": self.cfg["w"],
+            "h": self.cfg["h"],
+            "up": self.now_ms(),
+            "tchunk": 1,
+            "ptr": "abs" if self.absolute() else "rel",
+            "abs": int(self.absolute()),
+            "gop": m.gop_bytes,
+            "name": self.name,
+            "fz": int(m.frozen),
+        }
+        if self.cfg["mode"] == "ble":
+            data["hid"] = "ok" if self.bt_ready else "off"
+        if m.model:
+            data["src"] = m.model
+        if m.last_frame:
+            data["vage"] = int((time.monotonic() - m.last_frame) * 1000)
+        return data
+
+    def net(self):
+        return {
+            "mode": "sta",
+            "ip": self.ip,
+            "ssid": self.ssid,
+            "pass": "",
+            "vtok": self.media.token,
+        }
+
+    def local_status(self):
+        return {
+            "name": self.name,
+            "ble": self.radio_state,
+            "advertising": self.advertising,
+            "app_connected": self.linked,
+            "bluetooth_target_configured": bool(self.cfg.get("peer")),
+            "bluetooth_hid": self.bt_ready,
+            "bluetooth_detail": self.bt_detail,
+            "bluetooth_attempts": self.bt_attempts,
+            "usb_hid": self.usb.ready,
+            "input": self.cfg["mode"],
+            "airplay_name": "Manina Mac",
+            "airplay_port": self.air_port,
+            "airplay": self.media.ap,
+            "video_tcp": f"{self.ip}:7201",
+            "authenticated_video": self.media.link is not None,
+        }
+
+    async def radio_send(self, **fields):
+        await write_pipe(self.radio, json.dumps(fields).encode() + b"\n")
+
+    async def request(self, data, **fields):
+        if not self.linked:
+            raise InputError("app is disconnected")
+        self.ticket += 1
+        t = self.ticket
+        future = asyncio.get_running_loop().create_future()
+        self.pending[t] = future
+        try:
+            await self.radio_send(
+                **fields,
+                ticket=t,
+                session=self.session,
+                data=base64.b64encode(data).decode(),
+            )
+            if not await asyncio.wait_for(future, 4):
+                raise InputError("Bluetooth report was not accepted")
+        except TimeoutError as exc:
+            raise InputError("Bluetooth acknowledgement timed out") from exc
+        finally:
+            self.pending.pop(t, None)
+
+    async def notify(self, ch, data):
+        async with self.notify_lock:
+            await self.request(data, op="notify", ch=ch)
+
+    async def ble_video(self, data):
+        await self.notify(4, data)
+
+    async def report(self, rid, data):
+        if self.cfg["mode"] == "usb":
+            await self.usb.report(rid, data)
+        elif self.bt_ready:
+            await self.request(data, op="hid", report=rid)
+        else:
+            raise InputError("Bluetooth HID not paired")
+
+    def air_cmd(self, line):
+        if self.air and self.air.returncode is None:
+            self.air.stdin.write(line.encode() + b"\n")
+
+    def set_owner(self, ip):
+        self.air_cmd("owner " + str(ipaddress.IPv4Address(ip)))
+
+    async def state(self):
+        await self.radio_send(
+            op="state",
+            session=self.session,
+            net=self.net(),
+            status=self.status(),
+            ble=self.cfg["mode"] == "ble",
+        )
+
+    async def tick(self):
+        next_network_check = time.monotonic() + 5
+        while True:
+            if time.monotonic() >= next_network_check:
+                next_network_check = time.monotonic() + 5
+                with contextlib.suppress(RuntimeError):
+                    current = await asyncio.to_thread(
+                        physical_network, self.cfg.get("interface")
+                    )
+                    if current != self.ip:
+                        self.restart = True
+                        self.stop.set()
+                        return
+            await self.usb.probe()
+            await self.state()
+            await asyncio.sleep(1)
+
+    async def radio_events(self):
+        while line := await self.radio.stdout.readline():
+            m = json.loads(line)
+            event = m.get("event")
+            if event == "up":
+                self.session = m["session"]
+                self.cfg["owner"] = m["id"]
+                cfg_save(self.cfg)
+                self.linked = True
+                self.media.mtu = m["mtu"]
+                self.sent.clear()
+            elif event == "down":
+                self.linked = False
+                self.session = m["session"]
+                self.bt_ready = False
+                if self.running_command:
+                    self.running_command.cancel()
+                self.pointer.cancel_timer()
+                self.media.disconnect()
+                if self.cfg["mode"] == "usb" and self.usb.ready:
+                    with contextlib.suppress(InputError):
+                        await self.pointer.reset()
+                self.pointer.held = 0
+                await self.state()
+            elif event == "hid":
+                self.bt_ready = m["ready"]
+                self.bt_detail = m["detail"]
+                self.bt_attempts = m["attempts"]
+            elif event == "radio":
+                self.radio_state = {
+                    0: "unknown",
+                    1: "resetting",
+                    2: "unsupported",
+                    3: "permission denied",
+                    4: "powered off",
+                    5: "powered on",
+                }.get(m["state"], "unknown")
+                self.advertising = False
+            elif event == "advertising":
+                self.advertising = True
+            elif event == "error":
+                self.radio_state = m["message"]
+                self.advertising = False
+            elif event == "ack":
+                f = self.pending.get(m["ticket"])
+                if f and not f.done():
+                    f.set_result(m["ok"])
+            elif event == "cmd" and self.linked and m["session"] == self.session:
+                try:
+                    self.requests.put_nowait((self.session, m["line"]))
+                except asyncio.QueueFull:
+                    # The app serializes normal commands. Ignore overflow without blocking acknowledgements.
+                    pass
+        raise RuntimeError("Bluetooth helper exited")
+
+    async def air_events(self):
+        while True:
+            header = await self.air.stdout.readexactly(9)
+            typ, n, ts = struct.unpack("<cII", header)
+            if n > 16 << 20:
+                raise RuntimeError("oversized AirPlay frame")
+            data = await self.air.stdout.readexactly(n)
+            if typ == b"R":
+                self.air_port = ts
+            elif typ == b"B":
+                self.media.ap = "connected"
+            elif typ == b"E":
+                self.media.reset()
+            elif typ == b"M":
+                self.media.model = data.decode("ascii", errors="ignore")
+            elif typ == b"V" and self.linked:
+                self.media.accept_video(data)
+            elif typ == b"A" and self.linked:
+                self.media.audio_frame(data, ts)
+
+    async def handle(self, cmd, arg):
+        if cmd == "ping":
+            return "ok"
+        if cmd == "pace":
+            return "ok 3"
+        if cmd == "result":
+            if arg not in self.sent:
+                raise InputError("unknown id " + arg)
+            return "ok " + self.sent[arg]
+        if cmd == "snap":
+            await self.media.snap()
+        elif cmd == "stream" and arg in ("on", "off"):
+            self.media.streaming = arg == "on"
+            self.media.clear_queue()
+            if arg == "on" and not self.media.link:
+                self.media.enqueue(self.media.cached())
+        elif cmd == "bench":
+            (kb,) = numbers(arg, 1, 1)
+            if not 1 <= kb <= 4096:
+                raise InputError("usage: bench KB (1-4096)")
+            start = self.now_ms()
+            for _ in range(kb):
+                units = [Unit(BENCH, self.now_ms(), bytes(1024))]
+                if self.media.link:
+                    if not self.media.send_tcp(units):
+                        raise InputError("video send failed")
+                    await self.media.link.writer.drain()
+                else:
+                    await self.media.send_ble(units)
+            return f"ok {self.now_ms() - start}"
+        elif cmd in ("res", "fps"):
+            if cmd == "res":
+                w, h = numbers(arg, 2, 2)
+                if not (160 <= w <= 1920 and 160 <= h <= 2560):
+                    raise InputError("usage: res W H")
+                self.cfg.update(w=w, h=h)
+            else:
+                (fps,) = numbers(arg, 1, 1)
+                if not 1 <= fps <= 60:
+                    raise InputError("usage: fps 1..60")
+                self.cfg["fps"] = fps
+            self.air_cmd("display {w} {h} {fps}".format_map(self.cfg))
+            cfg_save(self.cfg)
+        elif cmd in ("hidmode", "ptrmode"):
+            field = "mode" if cmd == "hidmode" else "pointer"
+            if not arg:
+                return "ok " + (
+                    self.cfg[field] if cmd == "hidmode" or self.absolute() else "rel"
+                )
+            if arg not in (("usb", "ble") if cmd == "hidmode" else ("rel", "abs")):
+                raise InputError("invalid mode")
+            if cmd == "ptrmode" and arg == "abs" and self.cfg["mode"] == "ble":
+                raise InputError("absolute pointer requires USB")
+            if self.cfg[field] != arg:
+                if self.bt_ready or (self.cfg["mode"] == "usb" and self.usb.ready):
+                    await self.pointer.reset()
+                self.pointer.cancel_timer()
+                self.pointer.held = 0
+                self.cfg[field] = arg
+                cfg_save(self.cfg)
+                self.restart = True
+                return "ok " + arg + ", restarting"
+            return "ok " + arg
+        elif cmd == "log":
+            pass  # Phone debug lines may contain private app content; discard.
+        elif cmd == "vdbg":
+            return "ok " + self.media.ap
+        elif cmd == "own" and not arg:
+            return "ok " + (
+                self.media.owner + " locked" if self.media.owner else "none"
+            )
+        elif cmd in ("hear", "heard") and arg:
+            pass  # Local transcription stays in the app; there is no CLI relay.
+        else:
+            return await self.pointer.run(cmd, arg)
+        return "ok"
+
+    async def command(self, session, line):
+        ident, sep, body = line.partition(" ")
+        if not sep or not re.fullmatch(r"\d{1,12}", ident):
+            return
+        cmd, _, arg = body.partition(" ")
+        try:
+            async with self.input_lock:
+                reply = await self.handle(cmd, arg)
+        except InputError as exc:
+            reply = "err " + str(exc)
+        if session != self.session or not self.linked:
+            return
+        if cmd != "result":
+            self.sent[ident] = reply
+            while len(self.sent) > 8:
+                self.sent.popitem(last=False)
+        raw = (ident + " " + reply).encode()
+        with contextlib.suppress(InputError):
+            await self.notify(2, raw[: self.media.mtu])
+        if self.restart:
+            await asyncio.sleep(0.35)
+            self.stop.set()
+
+    async def commands(self):
+        while True:
+            session, line = await self.requests.get()
+            if session == self.session and self.linked:
+                self.running_command = asyncio.create_task(self.command(session, line))
+                try:
+                    await self.running_command
+                except asyncio.CancelledError:
+                    if asyncio.current_task().cancelling():
+                        raise
+                finally:
+                    self.running_command = None
+
+    async def local(self, reader, writer):
+        try:
+            error = None
+            cmd = (await asyncio.wait_for(reader.readline(), 2)).strip()
+            if cmd == b"stop":
+                self.restart = False
+                self.stop.set()
+            elif cmd == b"connect-hid":
+                if self.cfg["mode"] != "ble":
+                    error = "Select Bluetooth input in the app first."
+                elif not self.cfg.get("peer"):
+                    error = "Select a phone with ./board pair or ./board target-from-usb first."
+                else:
+                    await self.radio_send(op="connect-hid")
+            elif re.fullmatch(rb"peer (?:[0-9A-F]{2}:){5}[0-9A-F]{2}", cmd):
+                async with self.input_lock:
+                    self.pointer.cancel_timer()
+                    self.bt_ready = False
+                    self.cfg["peer"] = cmd[5:].decode()
+                    cfg_save(self.cfg)
+                    await self.radio_send(op="peer", peer=self.cfg["peer"])
+            reply = {"error": error} if error else self.local_status()
+            writer.write(json.dumps(reply).encode() + b"\n")
+            await writer.drain()
+        except (TimeoutError, OSError, ValueError):
+            pass
+        finally:
+            writer.close()
+
+    async def run(self):
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, self.stop.set)
+        # Hold the process lock until teardown to keep socket/config ownership unique.
+        with (STATE / "service.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as e:
+                raise RuntimeError("service already running") from e
+            async with await asyncio.start_server(
+                self.media.serve, self.ip, 7201, limit=512
+            ):
+                cfg_save(self.cfg)
+                SOCKET.unlink(missing_ok=True)
+                async with await asyncio.start_unix_server(
+                    self.local, SOCKET, limit=128
+                ):
+                    await self.run_helpers()
+
+    async def run_helpers(self):
+        from asyncio.subprocess import PIPE
+
+        tasks = []
+        try:
+            self.air = await asyncio.create_subprocess_exec(
+                str(RECEIVER),
+                "Manina Mac",
+                self.cfg["identity"],
+                str(STATE / "airplay.pem"),
+                str(self.cfg["w"]),
+                str(self.cfg["h"]),
+                str(self.cfg["fps"]),
+                stdin=PIPE,
+                stdout=PIPE,
+            )
+            self.radio = await asyncio.create_subprocess_exec(
+                str(RADIO), stdin=PIPE, stdout=PIPE
+            )
+            await self.radio_send(
+                op="init",
+                name=self.name,
+                net=self.net(),
+                status=self.status(),
+                peer=self.cfg.get("peer"),
+                owner=self.cfg.get("owner"),
+                ble=self.cfg["mode"] == "ble",
+            )
+            tasks = [
+                asyncio.create_task(fn())
+                for fn in (
+                    self.radio_events,
+                    self.air_events,
+                    self.commands,
+                    self.media.ble_worker,
+                    self.tick,
+                    self.stop.wait,
+                )
+            ]
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            self.pointer.cancel_timer()
+            self.linked = False
+            self.media.disconnect()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if self.usb.ready and self.cfg["mode"] == "usb":
+                with contextlib.suppress(InputError):
+                    await self.pointer.reset()
+            for p in (self.radio, self.air):
+                if p and p.returncode is None:
+                    p.stdin.close()
+                    try:
+                        await asyncio.wait_for(p.wait(), 2)
+                    except TimeoutError:
+                        p.kill()
+                        await p.wait()
+            SOCKET.unlink(missing_ok=True)

@@ -1,0 +1,48 @@
+--- a/lib/httpd.c
++++ b/lib/httpd.c
+@@ -302,6 +302,12 @@
+         logger_log(httpd->logger, LOGGER_ERR, "httpd: error in accept: %d %s",
+                    sock_err, SOCKET_ERROR_STRING(sock_err));
+         return -1;
++    }
++
++    extern int manina_peer_allowed(const struct sockaddr_storage *);
++    if (!manina_peer_allowed(&remote_saddr)) {
++        CLOSESOCKET(fd);
++        return 0;
+     }
+ 
+     local_saddrlen = sizeof(local_saddr);
+--- a/lib/raop_rtp_mirror.c
++++ b/lib/raop_rtp_mirror.c
+@@ -248,6 +248,13 @@
+                 logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
+                            "raop_rtp_mirror error in accept %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+                 break;
++            }
++
++            extern int manina_peer_allowed(const struct sockaddr_storage *);
++            if (!manina_peer_allowed(&saddr)) {
++                CLOSESOCKET(stream_fd);
++                stream_fd = -1;
++                continue;
+             }
+ 
+             // We're calling recv for a certain amount of data, so we need a timeout
+--- a/lib/httpd.c
++++ b/lib/httpd.c
+@@ -681,11 +681,9 @@
+         MUTEX_UNLOCK(httpd->run_mutex);
+         return -1;
+     }
+-    httpd->server_fd6 = netutils_init_socket(port, 1, 0);
+-        if (httpd->server_fd6 == -1) {
+-            logger_log(httpd->logger, LOGGER_WARNING, "Error initialising IPv6 socket %d", SOCKET_GET_ERROR());
+-            logger_log(httpd->logger, LOGGER_WARNING, "Continuing without IPv6 support");
+-        }
++    /* The original app gives us its IPv4 peer on the authenticated video socket.
++       Keep the advertised RTSP port IPv4-only so dual-stack senders retry IPv4. */
++    httpd->server_fd6 = -1;
+ 
+     if (httpd->server_fd4 != -1 && listen(httpd->server_fd4, backlog) == -1) {
+         logger_log(httpd->logger, LOGGER_ERR, "Error listening to IPv4 socket");

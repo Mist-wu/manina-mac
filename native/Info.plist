@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.manina.mac-board</string>
+<key>CFBundleName</key><string>Manina Mac</string>
+<key>CFBundleExecutable</key><string>Radio</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSUIElement</key><true/>
+<key>NSBluetoothAlwaysUsageDescription</key><string>Manina Mac connects the original iPhone app and the selected Bluetooth keyboard and mouse target.</string>
+</dict></plist>

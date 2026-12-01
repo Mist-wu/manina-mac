@@ -1,0 +1,26 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")"
+for tool in swiftc cmake pkg-config; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool. See README.md."; exit 1; }
+done
+# A changed FetchContent patch needs a fresh source tree.
+revision=$(shasum -a 256 native/peer.patch | cut -c1-12)
+native_dir=".build/airplay-$revision"
+cmake -S native -B "$native_dir" -DCMAKE_BUILD_TYPE=Release
+cmake --build "$native_dir" -j 4
+cp "$native_dir/receiver" .build/receiver.new
+mv -f .build/receiver.new .build/receiver
+app=".build/Manina Mac.app"
+mkdir -p "$app/Contents/MacOS"
+cp native/Info.plist "$app/Contents/Info.plist"
+swiftc -O native/Classic.swift native/main.swift -o "$app/Contents/MacOS/Radio" \
+    -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker native/Info.plist
+codesign --force --sign - "$app"
+if command -v uv >/dev/null; then
+    [ -x .venv/bin/python ] || uv venv --python '>=3.11' .venv
+    uv pip install --python .venv/bin/python -r requirements.txt
+else
+    [ -x .venv/bin/python ] || python3 -m venv .venv
+    .venv/bin/python -m pip install -r requirements.txt
+fi
