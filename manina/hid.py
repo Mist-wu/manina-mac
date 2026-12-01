@@ -191,12 +191,21 @@ class Pointer:
             pass
 
     async def move(self, dx, dy, step):
+        if self.absolute():
+            limit = 32767 // 50 + 1
+            dx, dy = (max(-limit, min(limit, value)) for value in (dx, dy))
         length = math.ceil(math.hypot(dx, dy) / min(40, max(1, step)))
         if length > 4096:
             raise InputError("move exceeds 4096 reports")
         x = y = 0
+
+        # pace.c uses lround, which rounds half steps away from zero.
+        def upto(delta, i):
+            magnitude = (2 * abs(delta) * i + length) // (2 * length)
+            return -magnitude if delta < 0 else magnitude
+
         for i in range(1, length + 1):
-            nx, ny = round(dx * i / length), round(dy * i / length)
+            nx, ny = upto(dx, i), upto(dy, i)
             await self.mouse(nx - x, ny - y)
             x, y = nx, ny
             await asyncio.sleep(0.008)
@@ -268,8 +277,8 @@ class Pointer:
             )
             for i in range(1, count + 1):
                 self.x, self.y = (
-                    round(ox + (x - ox) * i / count),
-                    round(oy + (y - oy) * i / count),
+                    ox + math.trunc((x - ox) * i / count),
+                    oy + math.trunc((y - oy) * i / count),
                 )
                 await self.mouse()
                 await asyncio.sleep(0.008 if self.held else 0.06)

@@ -158,6 +158,30 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(InputError):
             await pointer.run("type", "汉")
 
+    async def test_firmware_gesture_steps(self):
+        reports = []
+
+        async def collect(_, data):
+            reports.append(data)
+
+        relative = Pointer(collect, lambda: "ble", lambda: False)
+        await relative.run("move", "5 -1 3")
+        self.assertEqual(
+            [struct.unpack("<Bbbbb", data)[1:3] for data in reports], [(3, -1), (2, 0)]
+        )
+        reports.clear()
+        absolute = Pointer(collect, lambda: "ble", lambda: True)
+        await absolute.run("press", "")
+        await absolute.run("abs", "133 5 64")
+        self.assertEqual(
+            [struct.unpack("<BHHb", data)[1:3] for data in reports],
+            [(0, 0), (44, 1), (88, 3), (133, 5)],
+        )
+        reports.clear()
+        await absolute.run("move", "100000 0 40")
+        self.assertEqual(len(reports), 17)
+        self.assertEqual(struct.unpack("<BHHb", reports[-1]), (1, 32767, 5, 0))
+
     async def test_wch_serial(self):
         master, slave = pty.openpty()
         dev = CH9329(os.ttyname(slave), 9600)
