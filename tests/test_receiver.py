@@ -7,8 +7,10 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+
 from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
 from manina.service import RECEIVER
 
 
@@ -33,6 +35,8 @@ class Receiver(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual((typ, n), (b"R", 0))
                 r, w = await asyncio.open_connection("127.0.0.1", port)
+                connected = await asyncio.wait_for(proc.stdout.readexactly(9), 3)
+                self.assertEqual(struct.unpack("<cII", connected), (b"C", 0, 0))
                 seq = 0
 
                 async def request(method, path, body=b""):

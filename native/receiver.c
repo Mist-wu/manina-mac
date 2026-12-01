@@ -37,6 +37,7 @@ static void audio(void *ctx, raop_ntp_t *ntp, audio_decode_struct *d) {
     if (d->ct == 8 && d->data_len > 0) event('A', d->data, d->data_len, d->rtp_time);
 }
 static void running(void *ctx, bool on) { event(on ? 'B' : 'E', NULL, 0, 0); }
+static void connected(void *ctx) { event('C', NULL, 0, 0); }
 static int codec(void *ctx, video_codec_t c, unsigned short sw, unsigned short sh,
                  unsigned short x, unsigned short y, unsigned short w, unsigned short h) {
     return c == VIDEO_CODEC_H264 ? 0 : -1;
@@ -63,7 +64,7 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     atomic_store(&owner, htonl(INADDR_LOOPBACK));
     raop_callbacks_t cb = {.audio_process=audio, .video_process=video,
-        .video_set_codec_and_size=codec, .mirror_video_running=running, .video_reset=reset,
+        .video_set_codec_and_size=codec, .mirror_video_running=running, .video_reset=reset, .conn_init=connected,
         .audio_get_format=format, .audio_set_client_volume=volume, .conn_feedback=noop, .report_client_request=client,
         .register_client=register_client, .passwd=password, .check_register=registered, .video_pause=noop, .video_resume=noop};
     ntp_global_init();

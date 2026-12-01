@@ -151,6 +151,7 @@ class Board:
             )
             self.app_setup = "waiting for USB Bluetooth controller"
         self.air_port = None
+        self.air_connections = self.air_mirror_starts = 0
         self.session = self.ticket = 0
         self.pending = {}
         self.sent = OrderedDict()
@@ -222,6 +223,8 @@ class Board:
             "input": self.cfg["mode"],
             "airplay_name": "Manina Mac",
             "airplay_port": self.air_port,
+            "airplay_control_connections": self.air_connections,
+            "airplay_mirror_starts": self.air_mirror_starts,
             "airplay": self.media.ap,
             "airplay_video_frames": self.media.received_frames,
             "airplay_peer": self.media.owner,
@@ -401,7 +404,10 @@ class Board:
             data = await self.air.stdout.readexactly(n)
             if typ == b"R":
                 self.air_port = ts
+            elif typ == b"C":
+                self.air_connections += 1
             elif typ == b"B":
+                self.air_mirror_starts += 1
                 self.media.ap = "connected"
             elif typ == b"E":
                 self.media.reset()

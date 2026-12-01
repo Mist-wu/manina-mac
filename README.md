@@ -7,7 +7,7 @@
 1. 让 Mac 和 iPhone 加入同一局域网，将一个支持 BLE 外设模式、可由 libusb 打开的独立 USB 蓝牙 HCI 适配器接到 Mac。运行 `./build` 和 `./board start`。检查 `./board status` 的 `radio_backend` 和 `advertising`，例如 `usb:0`、`true`。
 2. 打开原版 **ESP32 Agent**。首页如果显示「演示数据已打开」，到「设置 → 开发者」关闭「演示数据」，退出 App 后重新打开。[原版 TestFlight](https://testflight.apple.com/join/1xQHgJcA)
 3. 在启动后的三分钟内点「连接小板」，选择 **Manina Mac XXXX**。实际后缀见状态中的 `name`。接受 iOS 的蓝牙配对和本地网络授权。`app_connected` 表示 App 已经读到加密网络配置，`authenticated_video` 表示视频回传已通过鉴权。已绑定的手机可在首次配对窗口结束后重连。
-4. 在 iPhone「控制中心 → 屏幕镜像」选择 **Manina Mac**。`airplay: streaming` 表示服务已收到 H.264 视频帧。
+4. 在 iPhone「控制中心 → 屏幕镜像」选择 **Manina Mac**。运行 `./board status` 可查看本次启动以来的三个计数：`airplay_control_connections` 是接收器接受的控制连接数，`airplay_mirror_starts` 是镜像启动次数，`airplay_video_frames` 是收到的 H.264 视频帧数。
 5. 在 iPhone「设置 → 辅助功能 → 触控」开启「辅助触控」。在 App 中选择蓝牙或 USB 输入，并依提示完成指针校准。
 
 ### 蓝牙键鼠
