@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from manina.hid import CH9329, InputError, Pointer, keyboard
 from manina.service import RADIO, ROOT
-from manina.video import Media, STARTCODE, mac
+from manina.video import STARTCODE, Media, mac
 
 TOKEN = "00112233445566778899aabbccddeeff"
 NONCE = "0f0e0d0c0b0a09080706050403020100"
@@ -53,9 +53,8 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(event["attempts"], 0)
                     self.assertFalse(event["ready"])
-                    self.assertEqual(
-                        event["detail"], "waiting for explicit connect-hid"
-                    )
+                    if not request["ble"]:
+                        self.assertFalse(event["listening"])
         finally:
             radio.stdin.close()
             await asyncio.wait_for(radio.wait(), 5)
@@ -106,6 +105,37 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
             w2.close()
             await w.wait_closed()
             await w2.wait_closed()
+
+    async def test_pinned_airplay_before_app_pairing(self):
+        for peer, linked in [("127.0.0.2", True), ("127.0.0.1", False)]:
+            with self.subTest(peer=peer, linked=linked):
+                media = Media(
+                    None,
+                    self.owners.append,
+                    lambda linked=linked: linked,
+                    lambda: 15,
+                    peer,
+                )
+                media.accept_video(
+                    CODE + b"\x67\x42" + CODE + b"\x68\x10" + CODE + b"\x65\x88"
+                )
+                self.assertEqual(media.ap, "streaming")
+                self.assertEqual(media.received_frames, 1)
+                cached = media.cached()
+                self.assertTrue(cached)
+                async with await asyncio.start_server(
+                    media.serve, "127.0.0.1", 0
+                ) as server:
+                    r, w = await asyncio.open_connection(
+                        "127.0.0.1", server.sockets[0].getsockname()[1]
+                    )
+                    self.assertEqual(await asyncio.wait_for(r.read(1), 2), b"")
+                    w.close()
+                    await w.wait_closed()
+                media.disconnect()
+                self.assertEqual(media.owner, peer)
+                self.assertEqual(media.cached(), cached)
+                self.assertIsNone(media.link)
 
     async def test_hid(self):
         calls = []

@@ -6,14 +6,15 @@ import contextlib
 import fcntl
 import ipaddress
 import json
-from pathlib import Path
 import re
 import secrets
 import signal
 import struct
 import subprocess
+import sys
 import time
 from collections import OrderedDict
+from pathlib import Path
 
 from .hid import CH9329, InputError, Pointer, numbers
 from .video import BENCH, Media, Unit
@@ -56,13 +57,40 @@ def physical_network(interface=None):
         interfaces = re.findall(r"Device: (en\d+)\)", listing)
     for dev in interfaces:
         r = subprocess.run(
-            ["/usr/sbin/ipconfig", "getifaddr", dev], capture_output=True, text=True
+            ["/usr/sbin/ipconfig", "getifaddr", dev],
+            capture_output=True,
+            text=True,
+            check=False,
         )
         if r.returncode == 0 and r.stdout.strip():
             return str(ipaddress.IPv4Address(r.stdout.strip()))
     raise RuntimeError(
         "Mac has no LAN IPv4 address; connect Wi-Fi/Ethernet or pass --interface"
     )
+
+
+def detect_usb_radio():
+    import usb1
+    from bumble.transport.usb import USB_BT_HCI_CLASS_TUPLE
+
+    with usb1.USBContext() as context:
+        for device in context.getDeviceIterator(skip_on_error=True):
+            signature = (
+                device.getDeviceClass(),
+                device.getDeviceSubClass(),
+                device.getDeviceProtocol(),
+            )
+            if signature == USB_BT_HCI_CLASS_TUPLE:
+                return "usb:0"
+            if signature[0] in (0, 0xEF):
+                for setting in device.iterSettings():
+                    if (
+                        setting.getClass(),
+                        setting.getSubClass(),
+                        setting.getProtocol(),
+                    ) == USB_BT_HCI_CLASS_TUPLE:
+                        return "usb:0"
+    return "unavailable"
 
 
 async def write_pipe(child, data):
@@ -75,6 +103,13 @@ async def write_pipe(child, data):
 class Board:
     def __init__(self, args):
         self.cfg = cfg_read()
+        self.radio_backend = getattr(args, "radio", None) or "auto"
+        if self.radio_backend == "auto":
+            self.radio_backend = detect_usb_radio()
+        self.single_link = self.radio_backend.startswith("usb:")
+        self.owner_key = "le_owner" if self.single_link else "owner"
+        if self.single_link and "le_irk" not in self.cfg:
+            self.cfg["le_irk"] = secrets.token_hex(16)
         for field in ("peer", "serial", "interface", "ssid", "baud"):
             val = getattr(args, field, None)
             if val is not None:
@@ -85,15 +120,29 @@ class Board:
         self.usb = CH9329(self.cfg.get("serial"), self.cfg.get("baud", 9600))
         self.bt_ready = self.linked = False
         self.bt_detail = "starting"
+        self.app_setup = "waiting for app"
         self.bt_attempts = 0
+        self.bt_listening = False
         self.began = time.monotonic()
+        airplay_peer = getattr(args, "airplay_peer", None)
         self.media = Media(
-            self.ble_video, self.set_owner, lambda: self.linked, self.now_ms
+            self.ble_video,
+            self.set_owner,
+            lambda: self.linked,
+            self.now_ms,
+            str(airplay_peer) if airplay_peer else None,
         )
         self.pointer = Pointer(self.report, lambda: self.cfg["mode"], self.absolute)
         self.radio = self.air = None
         self.advertising = False
+        self.radio_failed = False
         self.radio_state = "starting"
+        if self.radio_backend == "unavailable":
+            self.radio_state = "USB Bluetooth controller missing"
+            self.bt_detail = (
+                "Connect a dedicated USB Bluetooth HCI controller and restart."
+            )
+            self.app_setup = "waiting for USB Bluetooth controller"
         self.air_port = None
         self.session = self.ticket = 0
         self.pending = {}
@@ -109,7 +158,9 @@ class Board:
         return int((time.monotonic() - self.began) * 1000)
 
     def absolute(self):
-        return self.cfg["mode"] == "usb" and self.cfg["pointer"] == "abs"
+        return (self.single_link or self.cfg["mode"] == "usb") and self.cfg[
+            "pointer"
+        ] == "abs"
 
     def status(self):
         m = self.media
@@ -151,23 +202,36 @@ class Board:
         return {
             "name": self.name,
             "ble": self.radio_state,
+            "radio_backend": self.radio_backend,
             "advertising": self.advertising,
             "app_connected": self.linked,
+            "app_setup": self.app_setup,
             "bluetooth_target_configured": bool(self.cfg.get("peer")),
             "bluetooth_hid": self.bt_ready,
             "bluetooth_detail": self.bt_detail,
             "bluetooth_attempts": self.bt_attempts,
+            "bluetooth_listening": self.bt_listening,
             "usb_hid": self.usb.ready,
             "input": self.cfg["mode"],
             "airplay_name": "Manina Mac",
             "airplay_port": self.air_port,
             "airplay": self.media.ap,
+            "airplay_video_frames": self.media.received_frames,
+            "airplay_peer": self.media.owner,
             "video_tcp": f"{self.ip}:7201",
             "authenticated_video": self.media.link is not None,
         }
 
     async def radio_send(self, **fields):
-        await write_pipe(self.radio, json.dumps(fields).encode() + b"\n")
+        if (self.radio_backend == "unavailable" or self.radio_failed) and fields[
+            "op"
+        ] in ("state", "init"):
+            return
+        try:
+            await write_pipe(self.radio, json.dumps(fields).encode() + b"\n")
+        except (BrokenPipeError, ConnectionResetError, RuntimeError):
+            if fields["op"] != "state":
+                raise
 
     async def request(self, data, **fields):
         if not self.linked:
@@ -239,33 +303,41 @@ class Board:
             await asyncio.sleep(1)
 
     async def radio_events(self):
+        if self.radio is None:
+            await self.stop.wait()
+            return
         while line := await self.radio.stdout.readline():
             m = json.loads(line)
             event = m.get("event")
-            if event == "up":
+            if event == "setup":
+                self.app_setup = m["stage"]
+            elif event == "up":
                 self.session = m["session"]
-                self.cfg["owner"] = m["id"]
+                self.cfg[self.owner_key] = m["id"]
                 cfg_save(self.cfg)
                 self.linked = True
+                self.app_setup = "encrypted configuration read"
                 self.media.mtu = m["mtu"]
                 self.sent.clear()
+            elif (
+                event == "subscriptions"
+                and self.single_link
+                and self.cfg.get("le_owner") == m["id"]
+            ):
+                self.cfg["le_subscriptions"] = m["values"]
+                self.cfg["le_peer_profile"] = m["profile"]
+                cfg_save(self.cfg)
+            elif event == "mtu":
+                self.media.mtu = m["mtu"]
             elif event == "down":
-                self.linked = False
                 self.session = m["session"]
-                self.bt_ready = False
-                if self.running_command:
-                    self.running_command.cancel()
-                self.pointer.cancel_timer()
-                self.media.disconnect()
-                if self.cfg["mode"] == "usb" and self.usb.ready:
-                    with contextlib.suppress(InputError):
-                        await self.pointer.reset()
-                self.pointer.held = 0
+                await self.disconnect_app()
                 await self.state()
             elif event == "hid":
                 self.bt_ready = m["ready"]
                 self.bt_detail = m["detail"]
                 self.bt_attempts = m["attempts"]
+                self.bt_listening = m["listening"]
             elif event == "radio":
                 self.radio_state = {
                     0: "unknown",
@@ -291,7 +363,27 @@ class Board:
                 except asyncio.QueueFull:
                     # The app serializes normal commands. Ignore overflow without blocking acknowledgements.
                     pass
-        raise RuntimeError("Bluetooth helper exited")
+        self.radio_failed = True
+        self.bt_ready = self.bt_listening = self.advertising = False
+        if self.radio_state in ("starting", "powered on", "unknown"):
+            self.radio_state = "Bluetooth helper exited"
+        if self.linked:
+            await self.disconnect_app()
+        self.bt_detail = self.app_setup = self.radio_state
+        await self.stop.wait()
+
+    async def disconnect_app(self):
+        self.linked = False
+        self.app_setup = "disconnected"
+        self.bt_ready = False
+        if self.running_command:
+            self.running_command.cancel()
+        self.pointer.cancel_timer()
+        self.media.disconnect()
+        if self.cfg["mode"] == "usb" and self.usb.ready:
+            with contextlib.suppress(InputError):
+                await self.pointer.reset()
+        self.pointer.held = 0
 
     async def air_events(self):
         while True:
@@ -308,7 +400,7 @@ class Board:
                 self.media.reset()
             elif typ == b"M":
                 self.media.model = data.decode("ascii", errors="ignore")
-            elif typ == b"V" and self.linked:
+            elif typ == b"V" and (self.linked or self.media.pinned_owner):
                 self.media.accept_video(data)
             elif typ == b"A" and self.linked:
                 self.media.audio_frame(data, ts)
@@ -364,8 +456,13 @@ class Board:
                 )
             if arg not in (("usb", "ble") if cmd == "hidmode" else ("rel", "abs")):
                 raise InputError("invalid mode")
-            if cmd == "ptrmode" and arg == "abs" and self.cfg["mode"] == "ble":
-                raise InputError("absolute pointer requires USB")
+            if (
+                cmd == "ptrmode"
+                and arg == "abs"
+                and self.cfg["mode"] == "ble"
+                and not self.single_link
+            ):
+                raise InputError("absolute pointer requires USB HID or HID over GATT")
             if self.cfg[field] != arg:
                 if self.bt_ready or (self.cfg["mode"] == "usb" and self.usb.ready):
                     await self.pointer.reset()
@@ -434,7 +531,11 @@ class Board:
                 self.restart = False
                 self.stop.set()
             elif cmd == b"connect-hid":
-                if self.cfg["mode"] != "ble":
+                if self.radio_backend != "macos":
+                    error = (
+                        "connect-hid is only for the macos Classic diagnostic backend."
+                    )
+                elif self.cfg["mode"] != "ble":
                     error = "Select Bluetooth input in the app first."
                 elif not self.cfg.get("peer"):
                     error = "Select a phone with ./board pair or ./board target-from-usb first."
@@ -442,11 +543,12 @@ class Board:
                     await self.radio_send(op="connect-hid")
             elif re.fullmatch(rb"peer (?:[0-9A-F]{2}:){5}[0-9A-F]{2}", cmd):
                 async with self.input_lock:
-                    self.pointer.cancel_timer()
-                    self.bt_ready = False
                     self.cfg["peer"] = cmd[5:].decode()
                     cfg_save(self.cfg)
-                    await self.radio_send(op="peer", peer=self.cfg["peer"])
+                    if self.radio_backend == "macos":
+                        self.pointer.cancel_timer()
+                        self.bt_ready = False
+                        await self.radio_send(op="peer", peer=self.cfg["peer"])
             reply = {"error": error} if error else self.local_status()
             writer.write(json.dumps(reply).encode() + b"\n")
             await writer.drain()
@@ -491,16 +593,34 @@ class Board:
                 stdin=PIPE,
                 stdout=PIPE,
             )
-            self.radio = await asyncio.create_subprocess_exec(
-                str(RADIO), stdin=PIPE, stdout=PIPE
-            )
+            if self.media.pinned_owner:
+                self.set_owner(self.media.pinned_owner)
+            if self.radio_backend != "unavailable":
+                helper = (
+                    [sys.executable, "-m", "manina.le", self.radio_backend]
+                    if self.single_link
+                    else [str(RADIO)]
+                )
+                self.radio = await asyncio.create_subprocess_exec(
+                    *helper, stdin=PIPE, stdout=PIPE
+                )
             await self.radio_send(
                 op="init",
                 name=self.name,
                 net=self.net(),
                 status=self.status(),
                 peer=self.cfg.get("peer"),
-                owner=self.cfg.get("owner"),
+                owner=self.cfg.get(self.owner_key),
+                **(
+                    {
+                        "irk": self.cfg["le_irk"],
+                        "identity": self.cfg["identity"],
+                        "subscriptions": self.cfg.get("le_subscriptions"),
+                        "peer_profile": self.cfg.get("le_peer_profile"),
+                    }
+                    if self.single_link
+                    else {}
+                ),
                 ble=self.cfg["mode"] == "ble",
             )
             tasks = [

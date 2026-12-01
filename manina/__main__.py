@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import contextlib
 import fcntl
+import ipaddress
 import json
 import os
 import re
@@ -10,7 +11,7 @@ import subprocess
 import sys
 import time
 
-from .service import Board, RADIO, ROOT, SOCKET, STATE, cfg_read, cfg_save
+from .service import RADIO, ROOT, SOCKET, STATE, Board, cfg_read, cfg_save
 
 
 def control(cmd="status"):
@@ -28,6 +29,12 @@ def peer_addr(value):
     return addr
 
 
+def radio_selector(value):
+    if value in ("auto", "macos") or re.fullmatch(r"usb:[0-9]+", value):
+        return value
+    raise argparse.ArgumentTypeError("use auto, usb:INDEX, or macos")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="macOS board service for the original Manina iOS app"
@@ -36,6 +43,11 @@ def main():
     for name in ("start", "run"):
         p = action.add_parser(
             name, help="start in background" if name == "start" else "run in foreground"
+        )
+        p.add_argument(
+            "--radio",
+            type=radio_selector,
+            help="auto, usb:INDEX (combined GATT/HID), or macos (diagnostics)",
         )
         p.add_argument(
             "--bt-peer",
@@ -48,6 +60,11 @@ def main():
         )
         p.add_argument("--baud", type=int, choices=[9600, 19200, 38400, 57600, 115200])
         p.add_argument("--interface", help="physical LAN interface, e.g. en0")
+        p.add_argument(
+            "--airplay-peer",
+            type=ipaddress.IPv4Address,
+            help="accept AirPlay from this iPhone IPv4 before the app connects",
+        )
         p.add_argument("--ssid", help="name of the existing Wi-Fi network (optional)")
     for name, help_ in [
         ("status", "print live state"),
@@ -72,11 +89,13 @@ def main():
             if not board.restart:
                 return
     if args.cmd == "peers":
-        return subprocess.run([RADIO, "--list"]).returncode
+        return subprocess.run([RADIO, "--list"], check=False).returncode
     if args.cmd in ("pair", "target-from-usb", "forget"):
         address = None
         if args.cmd == "pair":
-            result = subprocess.run([RADIO, "--pair"], capture_output=True, text=True)
+            result = subprocess.run(
+                [RADIO, "--pair"], capture_output=True, text=True, check=False
+            )
             if result.returncode or not result.stdout.strip():
                 raise RuntimeError("No paired target selected.")
             address = peer_addr(result.stdout.strip().splitlines()[-1])
@@ -88,6 +107,7 @@ def main():
                 ["idevicepair", "-u", devices[0], "validate"],
                 capture_output=True,
                 timeout=6,
+                check=False,
             )
             if r.returncode:
                 raise RuntimeError("Unlock the iPhone and trust this Mac.")
@@ -117,6 +137,10 @@ def main():
             else:
                 cfg.pop("peer", None)
                 cfg.pop("owner", None)
+                cfg.pop("le_owner", None)
+                cfg.pop("le_subscriptions", None)
+                cfg.pop("le_peer_profile", None)
+                (STATE / "le-bonds.json").unlink(missing_ok=True)
             cfg_save(cfg)
         return
     if args.cmd in ("status", "stop", "connect-hid"):

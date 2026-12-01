@@ -1,7 +1,7 @@
 #!/bin/bash
 set -eu
 cd "$(dirname "$0")"
-if [ ! -x ".build/Manina Mac.app/Contents/MacOS/Radio" ] || [ ! -x .build/receiver ] || [ ! -x .venv/bin/python ]; then
+if [ ! -x ".build/Manina Mac.app/Contents/MacOS/Radio" ] || [ ! -x .build/receiver ] || [ ! -x .venv/bin/python ] || [ requirements.txt -nt .build/python-ready ]; then
     ./build
 fi
 exec .venv/bin/python -m manina "$@"

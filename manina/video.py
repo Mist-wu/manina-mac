@@ -44,7 +44,7 @@ class Link:
 
 
 class Media:
-    def __init__(self, ble_send, set_owner, allowed, now_ms):
+    def __init__(self, ble_send, set_owner, allowed, now_ms, pinned_owner=None):
         self.ble_send, self.set_owner, self.allowed, self.now_ms = (
             ble_send,
             set_owner,
@@ -54,8 +54,10 @@ class Media:
         self.token = secrets.token_hex(16)
         self.link = None
         self.seq = 0
+        self.received_frames = 0
         self.mtu = 20
-        self.owner = None
+        self.pinned_owner = pinned_owner
+        self.owner = pinned_owner
         self.streaming = False
         self.epoch = 0
         self.frames = deque()
@@ -93,9 +95,13 @@ class Media:
             self.link.writer.close()
             self.link = None
         self.token = secrets.token_hex(16)
-        self.owner = None
-        self.set_owner("127.0.0.1")
-        self.reset()
+        if self.pinned_owner:
+            self.epoch += 1
+            self.clear_queue()
+        else:
+            self.owner = None
+            self.set_owner("127.0.0.1")
+            self.reset()
 
     def enqueue(self, units):
         for unit in units:
@@ -115,6 +121,7 @@ class Media:
         if not any(n[0] & 31 in (1, 5) for n in content):
             return
         key = any(n[0] & 31 == 5 for n in content)
+        self.received_frames += 1
         self.last_frame = time.monotonic()
         self.ap = "streaming"
         stamp = max(self.now_ms(), self.latest_ts + 1)
@@ -269,6 +276,9 @@ class Media:
             return data.decode("ascii").strip().split()
 
         try:
+            peer = writer.get_extra_info("peername")[0]
+            if self.pinned_owner and self.pinned_owner != peer:
+                return
             if not self.allowed() or await line(4) != ["chal"]:
                 return
             epoch_token = self.token
@@ -293,7 +303,7 @@ class Media:
             self.link = local
             self.epoch += 1
             self.clear_queue()
-            self.owner = writer.get_extra_info("peername")[0]
+            self.owner = peer
             self.set_owner(self.owner)
             local.record(b"")
             self.send_tcp(self.cached(at))

@@ -4,17 +4,19 @@
 
 ## 第一次连接
 
-1. 让 Mac 和 iPhone 加入同一局域网。在本仓库运行 `./board start`。首次运行时允许 macOS 的蓝牙权限。
-2. 在 iPhone 打开原版 **ESP32 Agent**。首页如果显示「演示数据已打开」，请到 App 的「设置 → 开发者」关闭「演示数据」，从多任务界面退出 App 后重新打开。可从上游取得原版 App。[原版 TestFlight](https://testflight.apple.com/join/1xQHgJcA)
-3. 在 App 的板子列表选择 **Manina Mac XXXX**。实际后缀见 `./board status` 的 `name`。接受 iOS 的蓝牙配对和本地网络授权。状态中的 `app_connected` 表示加密 BLE 配置读取成功，`authenticated_video` 表示手机已经接通局域网回传。
-4. 在 iPhone「控制中心 → 屏幕镜像」选择 **Manina Mac**。看到 `airplay: streaming` 表示收到了 H.264 帧。键鼠的连接状态单独显示。
-5. 在 iPhone「设置 → 辅助功能 → 触控」开启「辅助触控」。在原版 App 中选择蓝牙或 USB 输入，并依提示完成指针校准。
+1. 让 Mac 和 iPhone 加入同一局域网，将一个支持 BLE 外设模式、可由 libusb 打开的独立 USB 蓝牙 HCI 适配器接到 Mac。运行 `./build` 和 `./board start`。检查 `./board status` 的 `radio_backend` 和 `advertising`，例如 `usb:0`、`true`。
+2. 打开原版 **ESP32 Agent**。首页如果显示「演示数据已打开」，到「设置 → 开发者」关闭「演示数据」，退出 App 后重新打开。[原版 TestFlight](https://testflight.apple.com/join/1xQHgJcA)
+3. 在启动后的三分钟内点「连接小板」，选择 **Manina Mac XXXX**。实际后缀见状态中的 `name`。接受 iOS 的蓝牙配对和本地网络授权。`app_connected` 表示 App 已经读到加密网络配置，`authenticated_video` 表示视频回传已通过鉴权。已绑定的手机可在首次配对窗口结束后重连。
+4. 在 iPhone「控制中心 → 屏幕镜像」选择 **Manina Mac**。`airplay: streaming` 表示服务已收到 H.264 视频帧。
+5. 在 iPhone「设置 → 辅助功能 → 触控」开启「辅助触控」。在 App 中选择蓝牙或 USB 输入，并依提示完成指针校准。
 
 ### 蓝牙键鼠
 
-Mac 通过系统的 IOBluetooth Classic HID 发布键盘、相对鼠标和消费控制报告。App 的控制通道使用定制 BLE GATT。已配对的手机可以通过 `./board pair` 选择。如果 iPhone 已用数据线信任本机，运行 `./board target-from-usb` 可按手机报告的蓝牙地址选择，适合 Mac 配过多台设备的情况。这个命令需要 Homebrew 的 `libimobiledevice`。
+默认后端在独立 USB 蓝牙控制器上同时发布原版 App 的 GATT 服务、标准 HID over GATT 和电池服务。鼠标、键盘、媒体键及 App 控制共用一次 BLE 配对。鼠标报告支持相对和绝对坐标。选定某个控制器可用 `./board start --radio usb:0`。`bluetooth_hid: true` 表示绑定手机在加密连接上订阅了鼠标输入报告。BLE 密钥、手机的通知订阅及当前报告模式保存在本地，供重连使用。[Bumble 的 USB 控制器文档](https://google.github.io/bumble/transports/usb.html)
 
-选好手机并在 App 中选用蓝牙输入后，运行 `./board connect-hid` 发起一次键鼠连接。服务启动、轮询状态和连接失败都不会自动发起配对。首次连接时可在 iPhone 的「设置 → 辅助功能 → 触控 → 辅助触控 → 设备 → 蓝牙设备」选择 Mac。系统列表可能显示 Mac 的电脑名。`bluetooth_attempts` 是当前目标的主动连接尝试次数，`bluetooth_hid: true` 表示控制和中断两个 L2CAP 通道都已打开。`bluetooth_detail` 显示连接阶段或系统错误。原版 App 首次读取加密配置时，iOS 也可能显示板子的 BLE 配对确认。
+当前测试 Mac 内置 BCM_4388C2 通过 PCIe 连接。实测 macOS CoreBluetooth 拒绝发布标准 HID 服务 0x1812。没有检测到独立 USB 控制器时，默认启动仅运行网络接收器，蓝牙状态显示 `USB Bluetooth controller missing`。接入可供应用使用的控制器后重启服务。[Bumble 的 macOS 平台说明](https://google.github.io/bumble/platforms/macos.html)
+
+`--radio macos` 保留了内置 CoreBluetooth 加经典蓝牙 HID 的诊断模式。这台 iPhone 上，原版 App 在读取加密配置时出现 `Encryption is insufficient.`，随后重连。只有这个诊断模式使用 `./board pair`、`./board target-from-usb` 和手动单次 `./board connect-hid`。默认启动不会启用此模式。
 
 ### 有线键鼠
 
@@ -31,18 +33,20 @@ Mac 通过系统的 IOBluetooth Classic HID 发布键盘、相对鼠标和消费
 
 ## 启动、停止与构建
 
+要在蓝牙配对前单独接收这部 iPhone 的屏幕镜像，先在 iPhone 的「设置 → 无线局域网 → 当前网络 → IP 地址」查看 IPv4。运行 `./board stop`，再运行 `./board start --airplay-peer 手机IPv4`。在手机控制中心选择「屏幕镜像 → Manina Mac」。指定地址仅对本次启动生效，服务只接收来自该地址的 AirPlay。状态显示 `streaming` 表示已经收到视频帧。原版 App 连接后仍使用加密 BLE 配置和经过认证的视频通道。
+
 ```sh
 ./board start
 ./board status
 ./board stop
 ```
 
-`./board run` 在前台运行，Ctrl-C 退出。多个物理网络接口可用时，`./board start --interface en0` 指定 App 应连接的网卡；`--ssid` 可以填写已有 Wi-Fi 名称。BLE 控制和 Classic HID 使用各自的配对记录。更换 App 所在手机前，停止服务再运行 `./board forget`，即可清除服务记住的 App 和键鼠目标。macOS 和 iOS 的系统配对记录可在各自的蓝牙设置管理。
+`./board run` 在前台运行，Ctrl-C 退出。多个物理网络接口可用时，`./board start --interface en0` 指定 App 应连接的网卡；`--ssid` 可以填写已有 Wi-Fi 名称。更换 App 所在手机前，停止服务再运行 `./board forget`，即可清除服务保存的手机绑定、通知订阅和诊断模式的键鼠目标。macOS 和 iOS 的系统配对记录可在各自的蓝牙设置管理。
 
 构建使用 Xcode Command Line Tools、Homebrew、Python 3.11 或更新版本。首次构建需要网络。已装好工具后运行以下命令。
 
 ```sh
-brew install cmake pkgconf libplist openssl@3
+brew install cmake pkgconf libplist libusb openssl@3
 ./build
 ```
 
@@ -62,7 +66,7 @@ AirPlay 接收器从固定提交和 SHA-256 校验过的 UxPlay 源码构建，�
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-协议测试包括真实 RTSP 配对、认证失败、连接替换、键鼠报告和通过伪终端执行的 CH9329 请求/回包。安装 `ffmpeg` 并将原版仓库放在同级 `esp32-iphone-agent` 目录后，测试还会编译上游 iOS 的 `LanAuth`、`VideoAssembler` 和 `AudioRecord`，解密真实 TCP 测试流并逐帧比对 H.264 解码结果。可通过 `MANINA_UPSTREAM` 指定上游检出目录。此测试不会操作手机。
+虚拟 HCI 控制器测试执行完整的 SMP 配对与加密、加密前的拒读、原版 App 通知订阅及请求应答、同一连接的三种 HID 报告、绑定重连和 USB 模式的服务发现。当前机器未接入独立 USB 蓝牙控制器，实机 BLE/HID 互通尚待验证。其他协议测试包括真实 RTSP 配对、认证失败、连接替换、键鼠报告和通过伪终端执行的 CH9329 请求/回包。安装 `ffmpeg` 并将原版仓库放在同级 `esp32-iphone-agent` 目录后，测试还会编译上游 iOS 的 `LanAuth`、`VideoAssembler` 和 `AudioRecord`，解密真实 TCP 测试流并逐帧比对 H.264 解码结果。可通过 `MANINA_UPSTREAM` 指定上游检出目录。此测试不会操作手机。
 
 ## 来源与许可
 
