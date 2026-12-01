@@ -1,16 +1,20 @@
 """./board monitor: the service's live state in the terminal."""
 
+import codecs
 import json
+import os
 import select
 import shutil
 import socket
+import subprocess
 import sys
+import tempfile
 import termios
 import time
 import tty
 import unicodedata
 
-from .service import SOCKET, STATE
+from .service import ROOT, SOCKET, STATE
 
 DIM, BOLD, RESET = "\x1b[2m", "\x1b[1m", "\x1b[0m"
 GREEN, YELLOW, RED, CYAN = "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[36m"
@@ -40,6 +44,60 @@ def clip(text, room):
             return out[:-1] + "…"
         out += char
     return out
+
+
+def tail(text, room):
+    """The end of a string that fits: what was typed last stays in view."""
+    if width(text) <= room:
+        return text
+    out = ""
+    for char in reversed(text):
+        if width(char + out) > room - 1:
+            break
+        out = char + out
+    return "…" + out
+
+
+def edit(text, keys):
+    """The task box after a burst of keys: (text, "" while typing | "submit" | "cancel")."""
+    if keys.startswith("\x1b"):  # Esc alone cancels; arrows and the like do nothing
+        return text, "cancel" if keys == "\x1b" else ""
+    for key in keys:
+        if key in "\r\n":
+            return text.strip(), "submit"
+        if key in "\x7f\x08":
+            text = text[:-1]
+        elif key == "\x15":  # Ctrl-U
+            text = ""
+        elif key.isprintable():
+            text += key
+    return text, ""
+
+
+def launch(goal):
+    """Start ./board agent on its own, so it outlives the monitor: (process, what it wrote to stderr)."""
+    errors = tempfile.TemporaryFile()
+    child = subprocess.Popen(
+        [sys.executable, "-m", "manina", "agent", "--", goal],
+        cwd=ROOT,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=errors,
+        start_new_session=True,
+    )
+    return child, errors
+
+
+def reap(child, errors, halted):
+    """An agent that died leaves its log open; close it with the reason, which is returned."""
+    if not child.returncode:
+        return ""
+    errors.seek(0)
+    said = errors.read().decode(errors="replace").strip().splitlines()
+    reason = "by the monitor" if halted else said[-1] if said else "agent failed"
+    with (STATE / "agent.log").open("a") as log:
+        log.write(f"stopped: {reason}\n")
+    return "" if halted else reason
 
 
 def lamp(state):
@@ -184,9 +242,10 @@ def picture(state, rates, room, rows):
     label = {
         "running": f"{GREEN}● 运行中{RESET}",
         "done": f"{DIM}○ 上次任务已完成 · {ago(idle)}{RESET}",
-        "stopped": f"{YELLOW}○ 上次任务到步数上限 · {ago(idle)}{RESET}",
+        "stopped": f"{YELLOW}○ 上次任务"
+        f"{'到步数上限' if log and log[-1].endswith('step limit') else '已停止'} · {ago(idle)}{RESET}",
         "broken": f"{YELLOW}○ 上次任务中断 · {ago(idle)}{RESET}",
-        "": f'{DIM}○ 尚无任务：./board agent "目标"{RESET}',
+        "": f"{DIM}○ 尚无任务：按回车输入{RESET}",
     }[phase]
     lines.append(f" {BOLD}Mac agent{RESET}  {label}")
     for line in log[-max(3, rows - len(lines) - 2) :]:
@@ -200,31 +259,77 @@ def run():
     out = sys.stdout
     if not out.isatty():
         raise RuntimeError("./board monitor needs a terminal.")
-    saved = termios.tcgetattr(sys.stdin)
+    keyboard = sys.stdin.fileno()
+    saved = termios.tcgetattr(keyboard)
+    decode = codecs.getincrementaldecoder("utf-8")("ignore").decode
     rates = []
+    state, polled = None, 0
+    typing = None  # the task being typed, None while the box is closed
+    child = errors = None  # the agent this monitor started
+    halted = False
+    notice, until = "", 0
     out.write("\x1b[?1049h\x1b[?25l")  # the alternate screen, no cursor
     try:
-        tty.setcbreak(sys.stdin)
+        tty.setcbreak(keyboard)
         while True:
-            state = status()
-            rates.append(state.get("airplay_kbps", 0) if state else 0)
-            del rates[:-200]
+            if time.monotonic() - polled >= 0.5:
+                polled = time.monotonic()
+                state = status()
+                rates.append(state.get("airplay_kbps", 0) if state else 0)
+                del rates[:-200]
+            if child and child.poll() is not None:
+                if reason := reap(child, errors, halted):
+                    notice, until = "任务失败：" + reason, time.monotonic() + 15
+                errors.close()
+                child = None
             size = shutil.get_terminal_size()
             room = min(size.columns, 72)
-            lines = picture(state, rates, room, size.lines)[: size.lines - 1]
-            lines.append(f" {DIM}q 退出{RESET}")
+            foot = []
+            if time.monotonic() < until:
+                foot.append(f" {YELLOW}{clip(notice, room - 2)}{RESET}")
+            if typing is None:
+                stop = "s 停止任务 · " if child else ""
+                foot.append(f" {DIM}回车 输入任务 · {stop}q 退出{RESET}")
+            else:
+                shown = tail(typing, room - 9)
+                foot.append(f" {BOLD}任务 >{RESET} {shown}")
+                foot.append(f" {DIM}回车 运行 · Esc 取消{RESET}")
+            lines = picture(state, rates, room, size.lines - len(foot) + 1)
+            lines = lines[: size.lines - len(foot)] + foot
             out.write("\x1b[H" + "".join(line + "\x1b[K\n" for line in lines)[:-1])
             out.write("\x1b[J")
+            if typing is None:
+                out.write("\x1b[?25l")
+            else:  # the cursor sits after the text, where an input method composes
+                out.write(f"\x1b[{len(lines) - 1};{9 + width(shown)}H\x1b[?25h")
             out.flush()
-            if select.select([sys.stdin], [], [], 0.5)[0] and sys.stdin.read(1) in (
-                "q",
-                "Q",
-                "\x1b",
-            ):
-                return
+            wait = max(0, polled + 0.5 - time.monotonic())
+            if not select.select([keyboard], [], [], wait)[0]:
+                continue
+            keys = decode(os.read(keyboard, 4096))
+            if typing is None:
+                if keys in ("q", "Q", "\x1b"):
+                    return
+                if keys in ("\r", "\n"):
+                    typing = ""
+                elif keys in ("s", "S") and child:
+                    halted, until = True, 0
+                    child.terminate()
+                continue
+            typing, event = edit(typing, keys)
+            if event:
+                goal, typing = typing, None
+                if event == "cancel" or not goal:
+                    continue
+                if child or agent_state()[1] == "running":
+                    # Two agents would fight over one pointer.
+                    notice = "已有任务在运行" + ("，先按 s 停止" if child else "")
+                    until = time.monotonic() + 6
+                    continue
+                (child, errors), halted, until = launch(goal), False, 0
     except KeyboardInterrupt:
         pass
     finally:
-        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, saved)
+        termios.tcsetattr(keyboard, termios.TCSADRAIN, saved)
         out.write("\x1b[?25h\x1b[?1049l")
         out.flush()

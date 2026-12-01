@@ -61,7 +61,7 @@ iPhone 的「设置 → 蓝牙」里如果留有与这台 Mac 的旧配对记录
 - 「打开 App」的做法与原版 App 相同：从底部横条上滑回主屏幕，`Cmd+Space` 调出搜索，键入名称，再点搜索结果里的图标。iPhone 忽略蓝牙键盘的 Home 键和 `Cmd+H`，`Cmd+Space` 只在主屏幕上有效。
 - 键盘只能键入 ASCII。中文 App 名由计划给出拼音；中文输入法下键入的英文会停留在待选状态。需要输入中文正文的任务请使用原版 App。
 - 画面解码需要 `ffmpeg`（`brew install ffmpeg`）。
-- `./board monitor` 在终端里实时显示蓝牙、键鼠、App、AirPlay 帧率与码率、最近一次输入和 agent 的每一步，按 `q` 退出。agent 的目标与步骤（含键入的文字）记在 `~/Library/Application Support/ManinaMac/agent.log`，每次任务开始时清空。
+- `./board monitor` 在终端里实时显示蓝牙、键鼠、App、AirPlay 帧率与码率、最近一次输入和 agent 的每一步。按回车打开任务输入框，键入目标后回车即由 Mac agent 执行（等同 `./board agent "目标"`，退出看板后任务继续），`s` 停止由看板启动的任务，`q` 退出。agent 的目标与步骤（含键入的文字）记在 `~/Library/Application Support/ManinaMac/agent.log`，每次任务开始时清空。
 
 ## 启动、停止与构建
 
