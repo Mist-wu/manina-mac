@@ -14,6 +14,8 @@
 
 默认后端在独立 USB 蓝牙控制器上同时发布原版 App 的 GATT 服务、标准 HID over GATT 和电池服务。鼠标、键盘、媒体键及 App 控制共用一次 BLE 配对。鼠标报告支持相对和绝对坐标。选定某个控制器可用 `./board start --radio usb:0`。`bluetooth_hid: true` 表示绑定手机在加密连接上订阅了鼠标输入报告。BLE 密钥、手机的通知订阅及当前报告模式保存在本地，供重连使用。[Bumble 的 USB 控制器文档](https://google.github.io/bumble/transports/usb.html)
 
+原版 App 的解除配对操作会先收到板端应答，随后服务断开连接、清除本机保存的 BLE 绑定与通知订阅，并重新开放三分钟配对窗口。iPhone 系统仍保存旧绑定时，可在「设置 → 蓝牙」中忘记该板。
+
 当前测试 Mac 内置 BCM_4388C2 通过 PCIe 连接。实测 macOS CoreBluetooth 拒绝发布标准 HID 服务 0x1812。没有检测到独立 USB 控制器时，默认启动仅运行网络接收器，蓝牙状态显示 `USB Bluetooth controller missing`。接入可供应用使用的控制器后重启服务。[Bumble 的 macOS 平台说明](https://google.github.io/bumble/platforms/macos.html)
 
 `--radio macos` 保留了内置 CoreBluetooth 加经典蓝牙 HID 的诊断模式。这台 iPhone 上，原版 App 在读取加密配置时出现 `Encryption is insufficient.`，随后重连。只有这个诊断模式使用 `./board pair`、`./board target-from-usb` 和手动单次 `./board connect-hid`。默认启动不会启用此模式。

@@ -62,9 +62,9 @@ class BoardLink(unittest.IsolatedAsyncioTestCase):
                 peripheral.keystore and await peripheral.keystore.get(board.owner)
             )
             self.assertTrue(board.active)
-            await char(1).write_value(b"@17 ping", with_response=True)
+            await char(1).write_value(b"17 ping", with_response=True)
             self.assertIn(
-                {"event": "cmd", "line": "@17 ping", "session": board.session}, events
+                {"event": "cmd", "line": "17 ping", "session": board.session}, events
             )
 
             async def send(op, data, **target):
@@ -79,7 +79,7 @@ class BoardLink(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(events[-1], {"event": "ack", "ticket": 7, "ok": True})
 
-            await send("notify", b"@17 ok", ch=2)
+            await send("notify", b"17 ok", ch=2)
             services = peer.get_services_by_uuid(short(0x1812))
             if mode == "ble":
                 (hid,) = services
@@ -106,7 +106,7 @@ class BoardLink(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(board.ready)
             else:
                 self.assertFalse(services)
-            self.assertEqual(await asyncio.wait_for(incoming, 1), b"@17 ok")
+            self.assertEqual(await asyncio.wait_for(incoming, 1), b"17 ok")
         finally:
             down = asyncio.Event()
             devices.connections[1].once(conn.EVENT_DISCONNECTION, lambda *_: down.set())

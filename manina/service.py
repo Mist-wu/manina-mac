@@ -47,6 +47,13 @@ def cfg_save(cfg):
     path.replace(STATE / "config.json")
 
 
+def clear_le_pairing(cfg):
+    # Called under the service lock while the radio process is stopped.
+    (STATE / "le-bonds.json").unlink(missing_ok=True)
+    for key in ("le_owner", "le_peer_profile", "le_subscriptions", "le_forget_pending"):
+        cfg.pop(key, None)
+
+
 def physical_network(interface=None):
     if interface:
         interfaces = [interface]
@@ -408,6 +415,13 @@ class Board:
     async def handle(self, cmd, arg):
         if cmd == "ping":
             return "ok"
+        if cmd == "unpair":
+            if arg or not self.single_link:
+                raise InputError("unpair requires the dedicated Bluetooth controller")
+            self.cfg["le_forget_pending"] = True
+            cfg_save(self.cfg)
+            self.restart = True
+            return "ok"
         if cmd == "pace":
             return "ok 3"
         if cmd == "result":
@@ -494,6 +508,8 @@ class Board:
         cmd, _, arg = body.partition(" ")
         try:
             async with self.input_lock:
+                if session != self.session or not self.linked or self.restart:
+                    return
                 reply = await self.handle(cmd, arg)
         except InputError as exc:
             reply = "err " + str(exc)
@@ -504,11 +520,13 @@ class Board:
             while len(self.sent) > 8:
                 self.sent.popitem(last=False)
         raw = (ident + " " + reply).encode()
-        with contextlib.suppress(InputError):
-            await self.notify(2, raw[: self.media.mtu])
-        if self.restart:
-            await asyncio.sleep(0.35)
-            self.stop.set()
+        try:
+            with contextlib.suppress(InputError):
+                await self.notify(2, raw[: self.media.mtu])
+        finally:
+            # The app may disconnect immediately after receiving the acknowledgement.
+            if self.restart:
+                asyncio.get_running_loop().call_later(0.35, self.stop.set)
 
     async def commands(self):
         while True:
@@ -567,6 +585,9 @@ class Board:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as e:
                 raise RuntimeError("service already running") from e
+            if self.cfg.get("le_forget_pending"):
+                clear_le_pairing(self.cfg)
+                cfg_save(self.cfg)
             async with await asyncio.start_server(
                 self.media.serve, self.ip, 7201, limit=512
             ):
@@ -575,7 +596,12 @@ class Board:
                 async with await asyncio.start_unix_server(
                     self.local, SOCKET, limit=128
                 ):
-                    await self.run_helpers()
+                    try:
+                        await self.run_helpers()
+                    finally:
+                        if self.cfg.get("le_forget_pending"):
+                            clear_le_pairing(self.cfg)
+                            cfg_save(self.cfg)
 
     async def run_helpers(self):
         from asyncio.subprocess import PIPE

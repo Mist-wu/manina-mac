@@ -11,7 +11,16 @@ import subprocess
 import sys
 import time
 
-from .service import RADIO, ROOT, SOCKET, STATE, Board, cfg_read, cfg_save
+from .service import (
+    RADIO,
+    ROOT,
+    SOCKET,
+    STATE,
+    Board,
+    cfg_read,
+    cfg_save,
+    clear_le_pairing,
+)
 
 
 def control(cmd="status"):
@@ -137,10 +146,7 @@ def main():
             else:
                 cfg.pop("peer", None)
                 cfg.pop("owner", None)
-                cfg.pop("le_owner", None)
-                cfg.pop("le_subscriptions", None)
-                cfg.pop("le_peer_profile", None)
-                (STATE / "le-bonds.json").unlink(missing_ok=True)
+                clear_le_pairing(cfg)
             cfg_save(cfg)
         return
     if args.cmd in ("status", "stop", "connect-hid"):
