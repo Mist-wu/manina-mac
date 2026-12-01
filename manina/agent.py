@@ -11,6 +11,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 import tempfile
 import time
 import urllib.error
@@ -19,6 +20,7 @@ from pathlib import Path
 
 from PIL import Image, ImageChops
 
+from . import pinyin
 from .service import ROOT, SOCKET, STATE
 
 JEV_URL = "https://api.typesafe.ai/v1/systemone"
@@ -56,7 +58,7 @@ N. Swipe up|down|left|right to <purpose>
 N. Pick <count> pictures showing "<what the pictures must show, in English>"   (one step, in a photo picker's grid)
 Never plan a step that publishes, sends, pays or deletes; when the goal asks for a draft, end with the steps that keep it
 (WeChat Moments: Tap 取消, then Tap 保留).
-The keyboard types ASCII only; a Type step holds text the goal asks for."""
+A Type step holds the text the goal asks for, in the language it asks for: English and Chinese can both be typed."""
 TAP_VERB = r"(?i)^\s*(?:tap|click|press|点击|轻点)\s*"
 # Steps that publish, send, pay or delete are the user's to take, as in the original app.
 FINAL = re.compile(
@@ -438,42 +440,150 @@ def pick(key, path, count, what):
     return chosen
 
 
-def latin_keyboard(key, path):
-    """Bring the keyboard to English before ASCII is typed; False when it stays on another language.
+def read(path):
+    """The text on the screen now, from this Mac's own OCR: [{text, left, top, right, bottom}]."""
+    screen(path)
+    try:
+        out = subprocess.run(
+            [ROOT / ".build/ocr", path], capture_output=True, check=True, timeout=30
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("The OCR helper is missing: run ./build.") from exc
+    return json.loads(out.stdout)
+
+
+# (from, to): presses of Ctrl+Space that went from one keyboard to the other, learned in this run;
+# "now": the keyboard in use, while one text is being typed.
+HOPS = {}
+
+
+def set_keyboard(want, path):
+    """Bring the on-screen keyboard to "english" or "pinyin" with Ctrl+Space; False when it cannot be had.
 
     On a pinyin keyboard the letters of an English sentence are taken for syllables and every space picks a
     candidate: a WeChat caption came out as "G肉为i那个没有B让我来S…" (2026-12-01). Ctrl+Space goes to the
-    next input source; the on-screen keyboard shows which one is in use.
+    next input source, and the space bar says which one is in use. The list of sources stays up for two
+    seconds after a press; presses within it move on through the list, so a known distance is one wait.
     """
-    question = {
-        "kind": {
-            "type": "choice",
-            "criteria": {
-                "english": "An English keyboard: the space bar says space or English, or is blank.",
-                "other": "Another language: 拼, 拼音 or 空格 on the space bar, Chinese or Japanese candidate "
-                "words above the keys, or an emoji keyboard.",
-                "none": "No on-screen keyboard is shown.",
-            },
-            "instructions": "The on-screen keyboard in `screenshot`.",
-        }
-    }
-    for _ in range(5):
-        seen = (
-            ask_jev(
-                key,
-                part_of(screen(path), 0, 0.55, 1, 1),
-                "Classify the keyboard.",
-                question,
-            ).get("kind")
-            or {}
-        )
-        if (seen.get("probabilities") or {}).get("other", 0) < 0.5:
-            return True  # English, or no keyboard to read: nothing to switch
+    known = HOPS.get("now")
+    if known == want:
+        return True
+    if (known, want) in HOPS:
+        # Within one text the keyboard is where this left it, and the way to the other is known:
+        # no reading, and no waiting for the list to go (the read-back at the end checks the text).
+        for _ in range(HOPS[known, want]):
+            ask("input key ctrl+space")
+            time.sleep(0.3)
+        time.sleep(0.5)
+        HOPS["now"] = want
+        return True
+    start = pinyin.keyboard(read(path))
+    now = start
+    for pressed in range(7):
+        if now == want:
+            if pressed:
+                HOPS[start, want] = pressed
+            HOPS["now"] = want
+            return True
+        if now is None:
+            return (
+                want == "english"
+            )  # no keyboard to read: ASCII goes in as before, Chinese cannot
         ask("input key ctrl+space")
-        time.sleep(
-            2.5
-        )  # the list of input sources stays up a moment, its Chinese names over the keys
+        time.sleep(2.6)  # until the list is gone from over the keys
+        now = pinyin.keyboard(read(path))
     return False
+
+
+def keys(text):
+    """ASCII through the keyboard as it is, a space and a new line as their keys."""
+    for part in re.findall(r" |\n|[^ \n]{1,40}", text):
+        ask(
+            {" ": "input key space", "\n": "input key enter"}.get(
+                part, "input type " + part
+            )
+        )
+
+
+def type_text(words, path):
+    """Type text in English and Chinese; None when done, else why it could not be.
+
+    Latin words go through the English keyboard and Chinese through the pinyin one (issue #8): a run of
+    characters is keyed as pinyin at once, then the bar is read and the candidate that is the next characters
+    wanted is taken, Right and Return for the first, a tap for another, until the run is in.
+    """
+    HOPS.pop("now", None)  # anyone may have changed the keyboard since the last text
+    if words.isascii():
+        if not set_keyboard("english", path):
+            return "键盘切不到英文"
+        keys(words)
+        return None
+    pieces, dropped = pinyin.runs(words)
+    if dropped:
+        say(f"   键盘打不出，已略过：{''.join(dropped)}")
+    for kind, piece in pieces:
+        if kind == "plain":
+            keys(piece)  # ASCII marks and digits go in as they are on either keyboard
+            continue
+        if kind == "latin":
+            # On the English keyboard: on pinyin, Return committed "Mac" as "Ma车" once a candidate
+            # had been taken with the keys before it.
+            if not set_keyboard("english", path):
+                return "键盘切不到英文"
+            keys(piece)
+            continue
+        if not set_keyboard("pinyin", path):
+            return "键盘切不到简体拼音（请在 iPhone 的键盘设置里添加）"
+        ask("input type " + pinyin.letters(piece))
+        wanted, mended = piece, False
+        while wanted:
+            time.sleep(0.6)
+            tokens = read(path)
+            if wanted != piece and not mended:
+                # Part is in. The rest shows as its letters while it is still being composed; gone, the
+                # candidate taken held more than was read of it ("我在北邮" came with an emoji for 学习 that
+                # OCR does not see): that extra is deleted and the rest keyed again, once.
+                shown = "".join(token["text"] for token in tokens).lower()
+                if pinyin.letters(wanted) not in shown:
+                    mended = True
+                    ask("input key backspace")
+                    ask("input type " + pinyin.letters(wanted))
+                    continue
+            bar = pinyin.candidates(tokens)
+            found = pinyin.choose(bar, wanted)
+            if not found:
+                ask("input key esc")  # nothing half-typed stays in the field
+                seen = " ".join(c["text"] for c in bar) or "没有候选"
+                return f"候选里没有「{wanted}」的开头（看到：{seen}）"
+            index, token = found
+            # Right then Return takes the first candidate. Space does too, but after a candidate was tapped
+            # it moved the highlight on instead (2026-12-01). An emoji OCR does not read can sit before
+            # the first candidate read: then it is tapped, not keyed.
+            if index == 0 and token["left"] < 0.08:
+                ask("input key right")
+                ask("input key enter")
+            else:
+                tap(
+                    round(500 * (token["left"] + token["right"])),
+                    round(500 * (token["top"] + token["bottom"])),
+                    path,
+                )
+            wanted = wanted[len(token["text"]) :]
+    # Read back: every run of Chinese should now be on the screen.
+    time.sleep(0.6)
+    shown = "".join(token["text"] for token in read(path))
+    missing = [
+        piece
+        for kind, piece in pieces
+        if kind == "han"
+        and piece not in shown
+        or kind == "latin"
+        and len(piece) > 2
+        and piece not in shown
+    ]
+    if missing:
+        return "读回时没看到：" + "、".join(missing)
+    return None
 
 
 def final_control(key, picture, x, y):
@@ -592,16 +702,14 @@ def act(op, text, box, key, path):
         return open_app(text, key, path)
     if op == "TYPE":
         words = quoted(text)
-        if (
-            not words
-            or not words.isascii()
-            or not re.match(r"\s*(?:type|enter|input|输入)", text, re.IGNORECASE)
+        if not words or not re.match(
+            r"\s*(?:type|enter|input|输入)", text, re.IGNORECASE
         ):
             return None
-        if not latin_keyboard(key, path):
+        if problem := type_text(words, path):
+            say("   没有打完：" + problem)
             return None
-        ask("input type " + words)
-        return json.dumps({"action": "type", "text": words})
+        return json.dumps({"action": "type", "text": words}, ensure_ascii=False)
     if op in FLICKS:
         dx, dy = FLICKS[op]
         point(500 - dx // 2, 500 - dy // 4)
@@ -647,6 +755,9 @@ def run(goal, limit=30):
         path = Path(folder) / "screen.jpg"
         picture = screen(path)
         for turn in range(1, limit + 1):
+            if steps and due >= len(steps):
+                say("done")  # every step of the plan was carried out
+                return True
             answers = jev(key, goal, steps, history, picture)
             chosen = answers.get("step") or {}
             step = chosen.get("choice", "other")
@@ -709,9 +820,6 @@ def run(goal, limit=30):
                         f"stopped: ({x}, {y}) 处是发布、发送、付款或删除按钮，留给你自己确认"
                     )
                     return False
-            if sure and op == "TYPE" and not quoted(text).isascii():
-                say("stopped: 键盘只能键入 ASCII，这一步的文字需要你输入或改用原版 App")
-                return False
             line = act(op, text, box, key, path) if sure else None
             if line and verb(text) == op:
                 due += 1

@@ -17,6 +17,7 @@ cp native/Info.plist "$app/Contents/Info.plist"
 swiftc -O native/main.swift -o "$app/Contents/MacOS/Radio" \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker native/Info.plist
 codesign --force --sign - "$app"
+swiftc -O native/ocr.swift -o .build/ocr
 if command -v uv >/dev/null; then
     [ -x .venv/bin/python ] || uv venv --python '>=3.11' .venv
     uv pip install --python .venv/bin/python -r requirements.txt
