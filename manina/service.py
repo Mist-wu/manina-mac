@@ -13,7 +13,7 @@ import struct
 import subprocess
 import sys
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from pathlib import Path
 
 from .hid import CH9329, InputError, Pointer, numbers
@@ -155,6 +155,9 @@ class Board:
         self.began = time.monotonic()
         self.inputs = 0  # keyboard and pointer commands carried out, for the monitor
         self.last_input = ""
+        self.activity = deque(
+            maxlen=12
+        )  # [unix time, "App" or "Mac", command, repeats]
         airplay_peer = getattr(args, "airplay_peer", None)
         if airplay_peer:
             self.cfg["phone_ip"] = str(airplay_peer)
@@ -266,6 +269,8 @@ class Board:
             "airplay_kbps": self.media.kbps if self.media.ap == "streaming" else 0,
             "inputs": self.inputs,
             "last_input": self.last_input,
+            "activity": list(self.activity),
+            "now": time.time(),
             "uptime": int(time.monotonic() - self.began),
             "airplay_peer": self.media.owner,
             "video_tcp": f"{self.ip}:7201",
@@ -516,7 +521,7 @@ class Board:
             elif typ == b"A" and self.linked:
                 self.media.audio_frame(data, ts)
 
-    async def handle(self, cmd, arg):
+    async def handle(self, cmd, arg, source="App"):
         if cmd == "ping":
             return "ok"
         if cmd == "unpair":
@@ -605,8 +610,19 @@ class Board:
             self.inputs += 1
             # Typed text may be private: the monitor shows only that something was typed.
             self.last_input = cmd if cmd == "type" else f"{cmd} {arg}".strip()
+            self.note(source, self.last_input)
             return reply
+        if cmd == "snap":
+            self.note(source, "snap")
         return "ok"
+
+    def note(self, source, text):
+        """One line of the monitor's activity list; a run of the same command is one line."""
+        last = self.activity[-1] if self.activity else None
+        if last and last[1] == source and last[2].split()[0] == text.split()[0]:
+            last[0], last[2], last[3] = time.time(), text, last[3] + 1
+        else:
+            self.activity.append([time.time(), source, text, 1])
 
     async def command(self, session, line):
         ident, sep, body = line.partition(" ")
@@ -669,7 +685,7 @@ class Board:
                 name, _, arg = cmd[6:].decode().strip().partition(" ")
                 try:
                     async with self.input_lock:
-                        reply = await self.handle(name, arg.strip())
+                        reply = await self.handle(name, arg.strip(), "Mac")
                     writer.write(json.dumps({"reply": reply or "ok"}).encode() + b"\n")
                 except InputError as exc:
                     writer.write(json.dumps({"error": str(exc)}).encode() + b"\n")

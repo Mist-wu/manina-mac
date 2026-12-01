@@ -6,6 +6,7 @@ import shutil
 import socket
 import sys
 import termios
+import time
 import tty
 import unicodedata
 
@@ -62,11 +63,31 @@ def spark(values, room):
     return "".join(BARS[min(7, int(8 * v / top))] for v in values)
 
 
-def agent_lines(count):
+def ago(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds} 秒前"
+    if seconds < 3600:
+        return f"{seconds // 60} 分钟前"
+    return f"{seconds // 3600} 小时前"
+
+
+def agent_state():
+    """The Mac agent's last run: (lines, "running" | "done" | "stopped" | "broken", seconds since its last line)."""
+    path = STATE / "agent.log"
     try:
-        return (STATE / "agent.log").read_text().splitlines()[-count:]
+        lines = path.read_text().splitlines()
+        idle = time.time() - path.stat().st_mtime
     except OSError:
-        return []
+        return [], "", 0
+    if not lines:
+        return [], "", 0
+    if lines[-1] == "done":
+        return lines, "done", idle
+    if lines[-1].startswith("stopped"):
+        return lines, "stopped", idle
+    # A step takes a few seconds; a log that stays open this long lost its agent.
+    return lines, "running" if idle < 120 else "broken", idle
 
 
 def colour(line):
@@ -135,17 +156,43 @@ def picture(state, rates, room, rows):
         ),
         rule,
         f" {DIM}码率{RESET} {CYAN}{spark(rates, room - 8)}{RESET}",
-        (
-            f" {DIM}输入{RESET} {state.get('inputs', 0)} 次"
-            f"  {DIM}最近{RESET} {clip(state.get('last_input') or '—', room - 22)}"
-        ),
         rule,
-        f" {BOLD}Agent{RESET}",
     ]
-    log = agent_lines(max(3, rows - len(lines) - 2))
-    lines += [" " + colour(clip(line, room - 2)) for line in log] or [
-        f' {DIM}尚无任务：./board agent "目标"{RESET}'
-    ]
+    # What is being done to the phone right now, whoever does it: the original app or the Mac's own agent.
+    now = state.get("now", time.time())
+    activity = state.get("activity") or []
+    quiet = now - activity[-1][0] if activity else None
+    who = {"App": "原版 App", "Mac": "Mac agent"}
+    if quiet is not None and quiet < 12:  # a driver thinks for seconds between steps
+        head = f"{GREEN}● {who[activity[-1][1]]} 正在操作{RESET}"
+    elif quiet is not None:
+        head = f"{DIM}○ 空闲 · 上次操作 {ago(quiet)}{RESET}"
+    else:
+        head = f"{DIM}○ 空闲 · 还没有操作{RESET}"
+    lines.append(
+        f" {BOLD}操作{RESET}  {head}  {DIM}共 {state.get('inputs', 0)} 次{RESET}"
+    )
+    for stamp, source, text, repeats in activity[-6:]:
+        fresh = now - stamp < 4
+        text = clip(text + (f" ×{repeats}" if repeats > 1 else ""), room - 30)
+        lines.append(
+            f"   {'' if fresh else DIM}{who[source]}{' ' * (10 - width(who[source]))}{text}{RESET}"
+            f" {DIM}{ago(now - stamp)}{RESET}"
+        )
+    lines.append(rule)
+    log, phase, idle = agent_state()
+    label = {
+        "running": f"{GREEN}● 运行中{RESET}",
+        "done": f"{DIM}○ 上次任务已完成 · {ago(idle)}{RESET}",
+        "stopped": f"{YELLOW}○ 上次任务到步数上限 · {ago(idle)}{RESET}",
+        "broken": f"{YELLOW}○ 上次任务中断 · {ago(idle)}{RESET}",
+        "": f'{DIM}○ 尚无任务：./board agent "目标"{RESET}',
+    }[phase]
+    lines.append(f" {BOLD}Mac agent{RESET}  {label}")
+    for line in log[-max(3, rows - len(lines) - 2) :]:
+        line = clip(line, room - 2)
+        # A finished run is history: dimmed, so its "done" is not read as the current state.
+        lines.append(" " + (colour(line) if phase == "running" else DIM + line + RESET))
     return lines
 
 
