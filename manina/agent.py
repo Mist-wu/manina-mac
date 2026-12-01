@@ -24,7 +24,7 @@ from .service import ROOT, SOCKET, STATE
 JEV_URL = "https://api.typesafe.ai/v1/systemone"
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 TAP_FLOOR, OTHER_FLOOR = 0.55, 0.7  # the original app's defaults
-# Pointer travel for the whole screen after `home`, in `move` units, measured on an iPhone 15 Pro Max
+# Pointer travel for the whole screen after `home` (which leaves the pointer 13% in from the left), in `move` units, measured on an iPhone 15 Pro Max
 # at the default tracking speed. Another phone or speed: MANINA_POINTER="x0 width height".
 POINTER = (-71, 543, 1177)
 
@@ -53,6 +53,9 @@ N. Open "<app name as shown on the phone>" keys:<latin letters to type in Spotli
 N. Tap <what to tap, as it looks on screen>
 N. Type "<exact text>"
 N. Swipe up|down|left|right to <purpose>
+N. Pick <count> pictures showing "<what the pictures must show, in English>"   (one step, in a photo picker's grid)
+Never plan a step that publishes, sends, pays or deletes; when the goal asks for a draft, end with the steps that keep it
+(WeChat Moments: Tap 取消, then Tap 保留).
 The keyboard types ASCII only; a Type step holds text the goal asks for."""
 TAP_VERB = r"(?i)^\s*(?:tap|click|press|点击|轻点)\s*"
 # Steps that publish, send, pay or delete are the user's to take, as in the original app.
@@ -147,15 +150,16 @@ def screen(path):
     return path.read_bytes()
 
 
-def changed(before, after):
-    """Whether two screens differ by more than the pointer and the clock."""
+def changed(before, after, share=0.0):
+    """Whether two screens differ by more than the pointer and the clock; `share`: by that part of the screen."""
     a, b = (
         Image.open(io.BytesIO(x)).convert("L").resize((90, 195))
         for x in (before, after)
     )
     if a.size != b.size:
         return True
-    return sum(1 for p in ImageChops.difference(a, b).getdata() if p > 24) > 60
+    differing = sum(1 for p in ImageChops.difference(a, b).getdata() if p > 24)
+    return differing > max(60, share * 90 * 195)
 
 
 def jev(key, goal, steps, history, picture):
@@ -222,14 +226,17 @@ def pointer_at(before, after, x, y):
     reach = w // 8
     left, top = max(0, x * w // 1000 - reach), max(0, y * h // 1000 - reach)
     area = (left, top, min(w, left + 2 * reach), min(h, top + 2 * reach))
-    diff = ImageChops.difference(a.crop(area), b.crop(area)).point(
-        lambda v: 255 if v > 14 else 0
-    )
+    diff = ImageChops.difference(a, b).point(lambda v: 255 if v > 14 else 0)
+    # `before` has the pointer where `home` leaves it, at the top a little in from the left: not the one sought.
+    diff.paste(0, (w * 80 // 1000, 0, w * 180 // 1000, h * 40 // 1000))
+    diff = diff.crop(area)
     box = diff.getbbox()
-    # The pointer is a disc about 4% of the width across; anything much larger is the screen changing.
-    if not box or not w // 60 <= box[2] - box[0] <= w // 12:
+    if not box:
         return None
-    if not w // 60 <= box[3] - box[1] <= w // 12:
+    # The pointer is a disc 4.5% of the width across. Anything else that differs is the screen changing, or
+    # the pointer melted into a control it hovers; a correction from that sent it off a circle it was on.
+    across, down = box[2] - box[0], box[3] - box[1]
+    if not w * 0.033 <= across <= w * 0.058 or abs(across - down) > w * 0.009:
         return None
     return (
         (left + (box[0] + box[2]) / 2) * 1000 / w,
@@ -246,7 +253,7 @@ def point(x, y, path=None):
     x0, width, height = custom or POINTER
     ask("input home")
     before = screen(path) if path else None
-    ask(f"input move {max(0, x0 + x * width // 1000)} {y * height // 1000} 10")
+    ask(f"input move {x0 + x * width // 1000} {y * height // 1000} 10")
     for _ in range(2 if path else 0):
         time.sleep(0.3)
         seen = pointer_at(before, screen(path), x, y)
@@ -266,17 +273,15 @@ def go_home():
     ask("input flick 0 -1000 40")
 
 
-def locate(key, picture, what):
-    """Where Jev sees `what` on the screen: (x, y) in thousandths, or None when it is not sure."""
+def ask_jev(key, picture, task, questions):
+    """Jev's answers to questions about one picture (JPEG bytes)."""
     out = post(
         JEV_URL,
         key,
         {
             "model": os.environ.get("MANINA_JEV_MODEL", "jev-latest"),
-            "state": {"task": "Find " + what, "screenshot": "screenshot-1"},
-            "questions": {
-                "box": {"type": "box", "instructions": f"In `screenshot`: {what}."}
-            },
+            "state": {"task": task, "screenshot": "screenshot-1"},
+            "questions": questions,
             "assets": {
                 "screenshot-1": {
                     "type": "image",
@@ -287,14 +292,239 @@ def locate(key, picture, what):
         },
         {"TypeSafe-Danger-Zone-Images": "true"},
     )
-    found = (out.get("answers") or {}).get("box") or {}
-    box = found.get("box")
-    if not box or found.get("confidence", 0) < TAP_FLOOR:
-        return None
-    return (
-        round(500 * (box["left"] + box["right"])),
-        round(500 * (box["top"] + box["bottom"])),
+    return out.get("answers") or {}
+
+
+def box_of(key, picture, what):
+    """Jev's box for `what` (left, top, right, bottom in 0..1) and how sure it is; (None, 0) without one."""
+    found = (
+        ask_jev(
+            key,
+            picture,
+            "Find " + what,
+            {"box": {"type": "box", "instructions": f"In `screenshot`: {what}."}},
+        ).get("box")
+        or {}
     )
+    box = found.get("box")
+    if not box:
+        return None, 0
+    return (box["left"], box["top"], box["right"], box["bottom"]), found.get(
+        "confidence", 0
+    )
+
+
+def locate(key, picture, what):
+    """Where Jev sees `what` on the screen: (x, y) in thousandths, or None when it is not sure."""
+    box, confidence = box_of(key, picture, what)
+    if not box or confidence < TAP_FLOOR:
+        return None
+    return round(500 * (box[0] + box[2])), round(500 * (box[1] + box[3]))
+
+
+def part_of(picture, left, top, right, bottom):
+    """A region of a picture (0..1) as its own JPEG, enlarged: Jev refuses small pictures."""
+    image = Image.open(io.BytesIO(picture))
+    w, h = image.size
+    part = image.crop(
+        (
+            max(0, round(left * w)),
+            max(0, round(top * h)),
+            min(w, round(right * w)),
+            min(h, round(bottom * h)),
+        )
+    )
+    part = part.resize((720, max(1, 720 * part.height // part.width)))
+    data = io.BytesIO()
+    part.convert("RGB").save(data, "JPEG", quality=90)
+    return data.getvalue()
+
+
+def pick(key, path, count, what):
+    """Choose up to `count` pictures showing `what` in a photo picker's grid; how many were chosen.
+
+    Jev finds the first thumbnail, which gives the grid; each cell is then shown to Jev alone and asked what
+    it is (on the whole screen it is 0.2 sure where "a Brawl Stars screenshot" is, on one cell 0.98),
+    and a cell that fits is chosen by the circle in its top right corner: a tap on the thumbnail itself
+    only previews it.
+    """
+    picture = screen(path)
+    cell, confidence = box_of(
+        key, picture, "the first photo thumbnail at the top left of the photo grid"
+    )
+    if not cell or confidence < TAP_FLOOR or not 0.15 <= cell[2] <= 0.55:
+        return 0
+    image = Image.open(io.BytesIO(picture))
+    columns = round(1 / cell[2])  # the first cell ends where the second starts
+    wide = 1 / columns
+    high = wide * image.width / image.height  # thumbnails are square
+    top = cell[1]
+    marks = {
+        "chosen": "A coloured badge with a number or a tick is in the top right corner.",
+        "empty": "An empty circle is in the top right corner.",
+    }
+
+    def cell_is(now, left, top, question, inset=0.0):
+        """Jev's probabilities for one choice question about one cell of the grid."""
+        part = part_of(
+            now,
+            left + inset * wide,
+            top + inset * high,
+            left + (1 - inset) * wide,
+            top + (1 - inset) * high,
+        )
+        kind = ask_jev(key, part, "Classify the picture.", {"kind": question}).get(
+            "kind"
+        )
+        return (kind or {}).get("probabilities") or {}
+
+    chosen = 0
+    while top + high <= 0.92 and chosen < count:
+        for column in range(columns):
+            left = column * wide
+            content = {
+                "type": "choice",
+                "criteria": {
+                    "yes": f"The picture shows {what}.",
+                    "no": "The picture shows something else.",
+                },
+                "instructions": "What `screenshot` shows.",
+            }
+            mark = {
+                "type": "choice",
+                "criteria": marks,
+                "instructions": "The top right corner of `screenshot`.",
+            }
+            # Inset: a sliver of the neighbouring row made a sheet of paper a game screenshot.
+            if cell_is(picture, left, top, content, 0.08).get("yes", 0) < 0.7:
+                continue
+            if cell_is(picture, left, top, mark).get("chosen", 0) >= 0.5:
+                chosen += 1  # chosen before: a tap would take it out again
+                say(f"   kept {chosen}: row at {top:.2f}, column {column + 1}")
+            else:
+                # The circle is the size of the pointer: the grid's arithmetic drifts by more than that
+                # a few rows down, so Jev finds it in the cell (falling back on where it usually is).
+                ring, sure = box_of(
+                    key,
+                    part_of(picture, left, top, left + wide, top + high),
+                    "the empty circle in the top right corner",
+                )
+                fx, fy = (
+                    ((ring[0] + ring[2]) / 2, (ring[1] + ring[3]) / 2)
+                    if ring and sure >= 0.5
+                    else (0.8, 0.15)
+                )
+                tap(
+                    round(1000 * (left + fx * wide)),
+                    round(1000 * (top + fy * high)),
+                    path,
+                )
+                time.sleep(0.8)  # the badge animates in; the next aim compares pictures
+                after = screen(path)
+                if changed(picture, after, 0.5):
+                    # The tap landed on the thumbnail and opened it: back to the grid.
+                    say(
+                        f"   row at {top:.2f}, column {column + 1} opened instead; going back"
+                    )
+                    act("BACK", "", None, key, path)
+                    time.sleep(1)
+                elif cell_is(after, left, top, mark).get("chosen", 0) >= 0.5:
+                    chosen += 1
+                    say(f"   picked {chosen}: row at {top:.2f}, column {column + 1}")
+                picture = screen(path)
+            if chosen == count:
+                break
+        top += high
+    return chosen
+
+
+def latin_keyboard(key, path):
+    """Bring the keyboard to English before ASCII is typed; False when it stays on another language.
+
+    On a pinyin keyboard the letters of an English sentence are taken for syllables and every space picks a
+    candidate: a WeChat caption came out as "G肉为i那个没有B让我来S…" (2026-12-01). Ctrl+Space goes to the
+    next input source; the on-screen keyboard shows which one is in use.
+    """
+    question = {
+        "kind": {
+            "type": "choice",
+            "criteria": {
+                "english": "An English keyboard: the space bar says space or English, or is blank.",
+                "other": "Another language: 拼, 拼音 or 空格 on the space bar, Chinese or Japanese candidate "
+                "words above the keys, or an emoji keyboard.",
+                "none": "No on-screen keyboard is shown.",
+            },
+            "instructions": "The on-screen keyboard in `screenshot`.",
+        }
+    }
+    for _ in range(5):
+        seen = (
+            ask_jev(
+                key,
+                part_of(screen(path), 0, 0.55, 1, 1),
+                "Classify the keyboard.",
+                question,
+            ).get("kind")
+            or {}
+        )
+        if (seen.get("probabilities") or {}).get("other", 0) < 0.5:
+            return True  # English, or no keyboard to read: nothing to switch
+        ask("input key ctrl+space")
+        time.sleep(
+            2.5
+        )  # the list of input sources stays up a moment, its Chinese names over the keys
+    return False
+
+
+def final_control(key, picture, x, y):
+    """Whether the control at (x, y), in thousandths, publishes, sends, pays or deletes: Jev reads it."""
+    image = Image.open(io.BytesIO(picture))
+    w, h = image.size
+    cx, cy, reach = x * w // 1000, y * h // 1000, w // 5
+    part = image.crop(
+        (
+            max(0, cx - reach),
+            max(0, cy - reach // 2),
+            min(w, cx + reach),
+            min(h, cy + reach // 2),
+        )
+    )
+    data = io.BytesIO()
+    # Jev refuses small pictures ("Invalid image dimensions").
+    part = part.resize((720, 720 * part.height // part.width))
+    part.convert("RGB").save(data, "JPEG", quality=90)
+    out = post(
+        JEV_URL,
+        key,
+        {
+            "model": os.environ.get("MANINA_JEV_MODEL", "jev-latest"),
+            "state": {
+                "task": "Classify the control in the middle of the picture.",
+                "screenshot": "screenshot-1",
+            },
+            "questions": {
+                "kind": {
+                    "type": "choice",
+                    "criteria": {
+                        "final": "A button that publishes, posts, sends, submits, pays, buys or deletes "
+                        "(发表, 发布, 发送, 提交, 支付, 付款, 删除, Post, Send, Pay, Delete).",
+                        "other": "Anything else: navigation, cancel, keep, done, select, an item, a field, an icon.",
+                    },
+                    "instructions": "What the control in the middle of `screenshot` does when tapped.",
+                }
+            },
+            "assets": {
+                "screenshot-1": {
+                    "type": "image",
+                    "format": "jpg",
+                    "data_base64": base64.b64encode(data.getvalue()).decode(),
+                }
+            },
+        },
+        {"TypeSafe-Danger-Zone-Images": "true"},
+    )
+    kind = (out.get("answers") or {}).get("kind") or {}
+    return (kind.get("probabilities") or {}).get("final", 0) >= 0.5
 
 
 def open_app(text, key, path):
@@ -341,6 +571,7 @@ def verb(text):
         (r"open|launch|打开|启动", "OPEN"),
         (r"type|enter|input|输入", "TYPE"),
         (r"tap|click|press|点击|轻点", "TAP"),
+        (r"pick|choose|select|选择", "PICK"),
         (r"swipe (up|down|left|right)", None),
     ]:
         if found := re.match(r"\s*(?:" + pattern + r")(?![a-z])", text, re.IGNORECASE):
@@ -367,6 +598,8 @@ def act(op, text, box, key, path):
             or not re.match(r"\s*(?:type|enter|input|输入)", text, re.IGNORECASE)
         ):
             return None
+        if not latin_keyboard(key, path):
+            return None
         ask("input type " + words)
         return json.dumps({"action": "type", "text": words})
     if op in FLICKS:
@@ -378,8 +611,14 @@ def act(op, text, box, key, path):
         go_home()
         return '{"action": "home"}'
     if op == "BACK":
-        point(0, 500)
-        ask("input flick 400 0 20")  # the edge swipe that goes back
+        # The back arrow when one is seen: in a pager (a photo preview) the edge swipe turns the page instead.
+        if spot := locate(
+            key, screen(path), "the back arrow or close button at the top left corner"
+        ):
+            tap(*spot, path)
+        else:
+            point(0, 500)
+            ask("input flick 400 0 20")  # the edge swipe that goes back
         return '{"action": "back"}'
     return None
 
@@ -424,6 +663,21 @@ def run(goal, limit=30):
             if step.startswith("step ") and step[5:] in texts:
                 due = list(texts).index(step[5:])
             text = list(texts.values())[due] if due < len(texts) else ""
+            if verb(text) == "PICK":
+                say(f"{turn}: {step} PICK {text}")
+                count = int((re.search(r"\d+", text) or [1])[0])
+                chosen = pick(key, path, count, quoted(text) or text)
+                due += bool(chosen)
+                idle = 0 if chosen else idle + 1
+                picture = screen(path)
+                history.append(
+                    f'{turn}. {{"action": "pick", "chosen": {chosen}}} -> screen changed'
+                )
+                say("   " + history[-1])
+                if idle == 5:
+                    say(f"stopped: 连续 5 轮找不到该做什么（卡在「{text}」）")
+                    return False
+                continue
             if not sure and (planned := verb(text)):
                 # Jev is unsure what to do, and the plan says it outright.
                 op, sure = planned, planned != "TAP"
@@ -446,6 +700,15 @@ def run(goal, limit=30):
             if sure and verb(text) == op and FINAL.search(text):
                 say(f"stopped: 「{text}」会发布、发送、付款或删除，留给你自己确认")
                 return False
+            if sure and op == "TAP" and box:
+                # Whatever chose this tap, what it lands on is read first: Jev may aim at 发表 on its own.
+                x = round(500 * (box["left"] + box["right"]))
+                y = round(500 * (box["top"] + box["bottom"]))
+                if final_control(key, picture, x, y):
+                    say(
+                        f"stopped: ({x}, {y}) 处是发布、发送、付款或删除按钮，留给你自己确认"
+                    )
+                    return False
             if sure and op == "TYPE" and not quoted(text).isascii():
                 say("stopped: 键盘只能键入 ASCII，这一步的文字需要你输入或改用原版 App")
                 return False
